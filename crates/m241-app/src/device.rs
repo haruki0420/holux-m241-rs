@@ -25,7 +25,10 @@ use m241_flash::da::{
     accept_unverified_image, accept_vendor_image, check_image, check_layout, check_physical_image,
     classify_image, profile_patch_offsets, read_bt_mac_from_image, write_plan, write_plan_vendor,
 };
-use m241_flash::flow::{self, Event as FlowEvent, FlashRequest, MacProtectionMethod};
+use m241_flash::flow::{self, Event as FlowEvent, FlashRequest, MacProtectionMethod, Stage};
+
+/// Tauri IPC event name for real-time firmware dump/flash progress updates.
+pub const FW_PROGRESS_EVENT: &str = "m241:fw-progress";
 
 /// Typed confirmation word required to start [`fw_flash`].
 pub const WRITE_CONFIRMATION: &str = "WRITE";
@@ -401,6 +404,55 @@ pub struct FwRestartOutcome {
     pub method: String,
 }
 
+/// Real-time progress update emitted during [`fw_flash_with_progress`] and
+/// [`fw_dump_with_progress`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FwProgressEvent {
+    /// Operation name: `"flash"` or `"dump"`.
+    pub operation: String,
+    /// Machine-readable stage identifier (`"entering"`, `"reading"`,
+    /// `"comparing"`, `"loading_da"`, `"writing"`, `"reading_back"`, `"saving"`).
+    pub stage: String,
+    /// Human-readable Japanese label for the current phase.
+    pub stage_label: String,
+    /// Bytes transferred so far in the current transfer phase (`0` otherwise).
+    pub bytes: usize,
+    /// Total bytes expected in the current transfer phase (`0` otherwise).
+    pub total: usize,
+    /// Packets acknowledged so far during `"writing"`.
+    pub packets: usize,
+    /// Completion percentage (`0..=100`).
+    pub percent: u8,
+}
+
+fn progress_percent(bytes: usize, total: usize) -> u8 {
+    if total == 0 {
+        return 0;
+    }
+    u8::try_from((bytes.saturating_mul(100) / total).min(100)).unwrap_or(100)
+}
+
+fn stage_progress_event(operation: &str, stage: Stage) -> FwProgressEvent {
+    let (stage_key, stage_label) = match stage {
+        Stage::Entering => ("entering", "BootROM へ移行中…"),
+        Stage::Reading => ("reading", "ファームウェアを吸い出し中…"),
+        Stage::Comparing => ("comparing", "事前照合中…"),
+        Stage::LoadingDa => ("loading_da", "DA を転送中…"),
+        Stage::Writing => ("writing", "フラッシュ書き込み中…"),
+        Stage::ReadingBack => ("reading_back", "再起動して読み戻し照合中…"),
+    };
+    FwProgressEvent {
+        operation: String::from(operation),
+        stage: String::from(stage_key),
+        stage_label: String::from(stage_label),
+        bytes: 0,
+        total: 0,
+        packets: 0,
+        percent: 0,
+    }
+}
+
 /// Validate an absolute file path and read its bytes.
 fn read_absolute_file(raw: &str, label: &str) -> Result<Vec<u8>> {
     let trimmed = raw.trim();
@@ -500,7 +552,22 @@ fn epoch_patched_state(bytes: &[u8]) -> Option<bool> {
 /// # Errors
 ///
 /// [`Error`] from path validation, port opening, BootROM entry/read, or file writing.
+#[cfg(test)]
 pub fn fw_dump(port_name: &str, destination: &str, assume_brom: bool) -> Result<FwDumpOutcome> {
+    fw_dump_with_progress(port_name, destination, assume_brom, |_| {})
+}
+
+/// Dump firmware from `port_name` (read-only) while emitting [`FwProgressEvent`]s.
+///
+/// # Errors
+///
+/// [`Error`] from path validation, port opening, BootROM entry/read, or file writing.
+pub fn fw_dump_with_progress(
+    port_name: &str,
+    destination: &str,
+    assume_brom: bool,
+    mut on_progress: impl FnMut(FwProgressEvent),
+) -> Result<FwDumpOutcome> {
     let trimmed_port = port_name.trim();
     if trimmed_port.is_empty() {
         return Err(Error::Port {
@@ -510,15 +577,57 @@ pub fn fw_dump(port_name: &str, destination: &str, assume_brom: bool) -> Result<
     ensure_non_bluetooth_firmware_port(trimmed_port)?;
     let dest_path = prepare_output_path(destination, "destination")?;
     let transport = open_port(trimmed_port, entry_baud(assume_brom))?;
-    fw_dump_on(transport, &dest_path, assume_brom)
+    fw_dump_on_with_progress(transport, &dest_path, assume_brom, &mut on_progress)
 }
 
+#[cfg(test)]
 fn fw_dump_on<T: Transport>(
     transport: T,
     dest_path: &Path,
     assume_brom: bool,
 ) -> Result<FwDumpOutcome> {
-    let bytes = flow::dump(transport, assume_brom, &mut |_| {})?;
+    fw_dump_on_with_progress(transport, dest_path, assume_brom, &mut |_| {})
+}
+
+fn fw_dump_on_with_progress<T: Transport>(
+    transport: T,
+    dest_path: &Path,
+    assume_brom: bool,
+    on_progress: &mut dyn FnMut(FwProgressEvent),
+) -> Result<FwDumpOutcome> {
+    let mut last_percent: Option<u8> = None;
+    let mut last_bytes: usize = 0;
+    let bytes = flow::dump(transport, assume_brom, &mut |event| match event {
+        FlowEvent::Stage(stage) => on_progress(stage_progress_event("dump", stage)),
+        FlowEvent::Dump { read, total } => {
+            let percent = progress_percent(read, total);
+            let is_first = last_percent.is_none();
+            let is_last = total > 0 && read >= total && last_bytes < read;
+            if is_first || is_last || last_percent != Some(percent) {
+                last_percent = Some(percent);
+                last_bytes = read;
+                on_progress(FwProgressEvent {
+                    operation: String::from("dump"),
+                    stage: String::from("reading"),
+                    stage_label: String::from("ファームウェアを吸い出し中…"),
+                    bytes: read,
+                    total,
+                    packets: 0,
+                    percent,
+                });
+            }
+        }
+        _ => {}
+    })?;
+    on_progress(FwProgressEvent {
+        operation: String::from("dump"),
+        stage: String::from("saving"),
+        stage_label: String::from("ファイルへ保存中…"),
+        bytes: bytes.len(),
+        total: bytes.len(),
+        packets: 0,
+        percent: 100,
+    });
     std::fs::write(dest_path, &bytes).map_err(|source| Error::Io {
         path: Some(dest_path.display().to_string()),
         source,
@@ -879,6 +988,8 @@ fn fw_probe_da_on<T: Transport>(
 ///
 /// [`Error::Safety`] for an untyped confirmation, bad mode, layout failure, bad DA,
 /// or failed image/backup acceptance; or transport/DA/read-back errors.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub fn fw_flash(
     port_name: &str,
     image_path: &str,
@@ -887,6 +998,37 @@ pub fn fw_flash(
     mode: &str,
     assume_brom: bool,
     confirm_word: &str,
+) -> Result<FwFlashOutcome> {
+    fw_flash_with_progress(
+        port_name,
+        image_path,
+        backup_path,
+        da_path,
+        mode,
+        assume_brom,
+        confirm_word,
+        |_| {},
+    )
+}
+
+/// Program firmware through [`m241_flash::flow::flash`] while emitting [`FwProgressEvent`]s.
+///
+/// Requires `confirm_word.trim() == "WRITE"` before reading files or opening the port.
+///
+/// # Errors
+///
+/// [`Error::Safety`] for an untyped confirmation, bad mode, layout failure, bad DA,
+/// or failed image/backup acceptance; or transport/DA/read-back errors.
+#[allow(clippy::too_many_arguments)]
+pub fn fw_flash_with_progress(
+    port_name: &str,
+    image_path: &str,
+    backup_path: &str,
+    da_path: &str,
+    mode: &str,
+    assume_brom: bool,
+    confirm_word: &str,
+    mut on_progress: impl FnMut(FwProgressEvent),
 ) -> Result<FwFlashOutcome> {
     if confirm_word.trim() != WRITE_CONFIRMATION {
         return Err(Error::Safety {
@@ -914,7 +1056,7 @@ pub fn fw_flash(
         entry_baud(assume_brom)
     };
     let transport = open_port(trimmed_port, initial_baud)?;
-    fw_flash_on(
+    fw_flash_on_with_progress(
         transport,
         trimmed_port,
         &backup,
@@ -924,6 +1066,7 @@ pub fn fw_flash(
         parsed_mode,
         assume_brom,
         confirm_word,
+        &mut on_progress,
     )
 }
 
@@ -1020,6 +1163,7 @@ fn preflight_flash(mode: FlashMode, backup: &[u8], image: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn fw_flash_on<T: Transport>(
     transport: T,
@@ -1031,6 +1175,33 @@ fn fw_flash_on<T: Transport>(
     mode: FlashMode,
     assume_brom: bool,
     confirm_word: &str,
+) -> Result<FwFlashOutcome> {
+    fw_flash_on_with_progress(
+        transport,
+        port_name,
+        backup,
+        image,
+        da,
+        da_digest,
+        mode,
+        assume_brom,
+        confirm_word,
+        &mut |_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fw_flash_on_with_progress<T: Transport>(
+    transport: T,
+    port_name: &str,
+    backup: &[u8],
+    image: &[u8],
+    da: &[u8],
+    da_digest: DaDigest,
+    mode: FlashMode,
+    assume_brom: bool,
+    confirm_word: &str,
+    on_progress: &mut dyn FnMut(FwProgressEvent),
 ) -> Result<FwFlashOutcome> {
     if confirm_word.trim() != WRITE_CONFIRMATION {
         return Err(Error::Safety {
@@ -1083,9 +1254,34 @@ fn fw_flash_on<T: Transport>(
     let started = Instant::now();
     let mut warnings = Vec::new();
     let mut mac_method = MacProtectionMethod::NotApplicable;
+    let mut last_write_percent: Option<u8> = None;
+    let mut last_write_bytes: usize = 0;
     let report = m241_flash::flow::flash(transport, &request, &mut |event| match event {
         FlowEvent::Warning(msg) => warnings.push(msg),
         FlowEvent::MacProtection(method) => mac_method = method,
+        FlowEvent::Stage(stage) => on_progress(stage_progress_event("flash", stage)),
+        FlowEvent::Write {
+            packets,
+            bytes,
+            total,
+        } => {
+            let percent = progress_percent(bytes, total);
+            let is_first = packets == 1;
+            let is_last = total > 0 && bytes >= total && last_write_bytes < bytes;
+            if is_first || is_last || last_write_percent != Some(percent) {
+                last_write_percent = Some(percent);
+                last_write_bytes = bytes;
+                on_progress(FwProgressEvent {
+                    operation: String::from("flash"),
+                    stage: String::from("writing"),
+                    stage_label: String::from("フラッシュ書き込み中…"),
+                    bytes,
+                    total,
+                    packets,
+                    percent,
+                });
+            }
+        }
         _ => {}
     })?;
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1538,6 +1734,119 @@ mod tests {
             fw_inspect(&corrupt_path.display().to_string(), None).expect("inspect bad crc");
         assert_eq!(bad_inspect.crc32_status, "crc_mismatch");
         assert_eq!(bad_inspect.payload_bytes, None);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn fw_flash_on_with_progress_emits_stages_and_throttled_write_percent() {
+        let dir = temp_dir("m241-app-flash-progress");
+        let backup = synthetic_stock_v113();
+        let backup_path = dir.join("backup.bin");
+        let patched_path = dir.join("patched.bin");
+        std::fs::write(&backup_path, &backup).expect("write backup");
+        fw_patch(
+            &backup_path.display().to_string(),
+            &patched_path.display().to_string(),
+        )
+        .expect("patch");
+        let patched = std::fs::read(&patched_path).expect("read patched");
+        let (da, da_digest) = fake_da();
+        let fake = std::rc::Rc::new(std::cell::RefCell::new(m241_flash::FakeDa::with_firmware(
+            &backup,
+        )));
+
+        let mut events = Vec::new();
+        let outcome = fw_flash_on_with_progress(
+            SharedDa(fake),
+            "/dev/ttyUSB0",
+            &backup,
+            &patched,
+            &da,
+            da_digest,
+            FlashMode::Strict,
+            true,
+            WRITE_CONFIRMATION,
+            &mut |event| events.push(event),
+        )
+        .expect("flash succeeds");
+        assert_eq!(outcome.bytes_written, patched.len());
+
+        let stage_order: Vec<&str> = events
+            .iter()
+            .filter(|e| e.total == 0)
+            .map(|e| e.stage.as_str())
+            .collect();
+        assert_eq!(
+            stage_order,
+            vec![
+                "entering",
+                "comparing",
+                "loading_da",
+                "writing",
+                "reading_back"
+            ]
+        );
+        assert!(events.iter().all(|e| e.operation == "flash"));
+        assert!(events.iter().all(|e| !e.stage_label.is_empty()));
+
+        let write_progress: Vec<&FwProgressEvent> = events
+            .iter()
+            .filter(|e| e.stage == "writing" && e.total > 0)
+            .collect();
+        assert!(!write_progress.is_empty());
+        assert_eq!(write_progress.first().map(|e| e.packets), Some(1));
+        assert_eq!(write_progress.first().map(|e| e.percent), Some(0));
+        assert_eq!(
+            write_progress.last().map(|e| (e.bytes, e.total, e.percent)),
+            Some((patched.len(), patched.len(), 100))
+        );
+        assert!(
+            write_progress.len() <= 105,
+            "write progress events should be throttled (got {})",
+            write_progress.len()
+        );
+        for pair in write_progress.windows(2) {
+            assert!(pair[0].percent <= pair[1].percent);
+            assert!(pair[0].bytes < pair[1].bytes);
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn fw_dump_on_with_progress_emits_stages_and_percent() {
+        let dir = temp_dir("m241-app-dump-progress");
+        let dump_path = dir.join("dump.bin");
+        let stock = synthetic_stock_v113();
+        let fake = std::rc::Rc::new(std::cell::RefCell::new(m241_flash::FakeDa::with_firmware(
+            &stock,
+        )));
+
+        let mut events = Vec::new();
+        let outcome = fw_dump_on_with_progress(SharedDa(fake), &dump_path, true, &mut |event| {
+            events.push(event);
+        })
+        .expect("dump succeeds");
+        assert_eq!(outcome.bytes, stock.len() as u64);
+
+        assert!(events.iter().all(|e| e.operation == "dump"));
+        let stages: Vec<&str> = events
+            .iter()
+            .filter(|e| e.total == 0 || e.stage == "saving")
+            .map(|e| e.stage.as_str())
+            .collect();
+        assert_eq!(stages, vec!["entering", "reading", "saving"]);
+
+        let read_progress: Vec<&FwProgressEvent> = events
+            .iter()
+            .filter(|e| e.stage == "reading" && e.total > 0)
+            .collect();
+        assert!(!read_progress.is_empty());
+        assert_eq!(
+            read_progress.last().map(|e| (e.bytes, e.total, e.percent)),
+            Some((stock.len(), stock.len(), 100))
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

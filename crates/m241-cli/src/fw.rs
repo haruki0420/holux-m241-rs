@@ -1245,10 +1245,9 @@ fn reenter_bootrom<T: Transport>(transport: T, session: Session<'_>, why: Reentr
 
 /// How long the unit is given after `0xD9` before the first BootROM probe.
 ///
-/// A conservative settle, not a measured value: ⚠️ 未検証 on hardware because the
-/// write path has not run on a unit. The probe's stream window and the
-/// read-back's own timeout are what fail the command if this is too short.
-const BOOTROM_REENTRY_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+/// Shared with `m241-flash` (`m241_flash::flow::REENTRY_SETTLE`, 1500 ms) so
+/// CLI and GUI wait the same settle window before probing NMEA / `$PMTK180`.
+const BOOTROM_REENTRY_SETTLE: std::time::Duration = m241_flash::flow::REENTRY_SETTLE;
 
 /// Say what a failed write left behind, without claiming it wrote nothing.
 ///

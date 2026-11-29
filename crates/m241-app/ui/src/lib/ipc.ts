@@ -261,6 +261,20 @@ export type FwRestartOutcome = {
   method: string;
 };
 
+/** Tauri event name for real-time firmware dump/flash progress updates. */
+export const FW_PROGRESS_EVENT = "m241:fw-progress";
+
+/** Real-time progress payload emitted on `m241:fw-progress`, mirroring `m241_app::device::FwProgressEvent`. */
+export type FwProgressEvent = {
+  operation: "flash" | "dump" | string;
+  stage: string;
+  stageLabel: string;
+  bytes: number;
+  total: number;
+  packets: number;
+  percent: number;
+};
+
 /** `list_ports` — read-only enumeration; never opens a port. */
 export function listPorts(): Promise<PortInfo[]> {
   return invoke<PortInfo[]>("list_ports");

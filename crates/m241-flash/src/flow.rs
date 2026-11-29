@@ -47,15 +47,11 @@ pub const FIRMWARE_DUMP_LENGTH: usize = FLASH_WRITE_LENGTH;
 /// How long the unit is given to boot its firmware after `0xD9` before the
 /// BootROM re-entry probe.
 ///
-/// **Intended** to be the CLI's value (`BOOTROM_REENTRY_SETTLE`), but the two are
-/// independent literals: this one and `m241-cli/src/fw.rs`'s must be kept equal
-/// by hand, and a change to one does not change the other. A shared constant
-/// would be better; until then, "the same value" is a convention, not a fact the
-/// compiler enforces.
-///
-/// ⚠️ 未検証 for this combination: the CLI's write route has run on hardware
-/// (docs/dev/05-verification.md), but a GUI-driven write and read-back have not.
-pub const REENTRY_SETTLE: Duration = Duration::from_millis(250);
+/// Shared by both `m241-flash` (GUI/Tauri app) and `m241-cli`
+/// (`BOOTROM_REENTRY_SETTLE` in `crates/m241-cli/src/fw.rs` references this
+/// constant directly). Raised from 250 ms to 1500 ms after hardware testing
+/// observed a 5 s BootROM `0xA0` sync timeout right after `0xD9` reboot.
+pub const REENTRY_SETTLE: Duration = Duration::from_millis(1500);
 
 /// Where a session has got to, for a progress line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

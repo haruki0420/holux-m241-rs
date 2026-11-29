@@ -1515,7 +1515,7 @@ impl PendingWrite {
         da: DownloadAgent<T>,
         image: &[u8],
         da_start: u32,
-        prepare: impl FnOnce(T) -> Result<T>,
+        prepare: impl FnMut(T) -> Result<T>,
     ) -> Result<WriteReport> {
         self.verify_written_with_policy(da, image, da_start, prepare, ReadBackPolicy::Strict)
     }
@@ -1538,7 +1538,7 @@ impl PendingWrite {
         da: DownloadAgent<T>,
         image: &[u8],
         da_start: u32,
-        prepare: impl FnOnce(T) -> Result<T>,
+        prepare: impl FnMut(T) -> Result<T>,
         policy: ReadBackPolicy,
     ) -> Result<WriteReport> {
         let (report, _transport) = self
@@ -1553,6 +1553,10 @@ impl PendingWrite {
     /// serial port (e.g. restoring Bluetooth MAC via `$PMTK392` when `report.restarted`
     /// is `true`) use this to avoid closing and re-opening the transport.
     ///
+    /// If the first BootROM `sync()` after `0xD9` returns [`Error::Timeout`], `prepare`
+    /// and `sync()` are retried once without re-sending `0xD9` or touching flash. Other
+    /// errors (`State`, `Framing`, `Safety`, etc.) fail immediately with `PartialWrite`.
+    ///
     /// # Errors
     ///
     /// As [`Self::verify_written_with_policy`]. A failure of the trailing `0xA1` soft
@@ -1562,7 +1566,7 @@ impl PendingWrite {
         da: DownloadAgent<T>,
         image: &[u8],
         da_start: u32,
-        prepare: impl FnOnce(T) -> Result<T>,
+        mut prepare: impl FnMut(T) -> Result<T>,
         policy: ReadBackPolicy,
     ) -> Result<(WriteReport, T)> {
         let unfinished = PartialWrite {
@@ -1583,7 +1587,22 @@ impl PendingWrite {
         };
         let transport = prepare(da.into_transport()).map_err(|err| after_write(err, restarted))?;
         let mut rom = MtkBootRom::new(transport);
-        rom.sync().map_err(|err| after_write(err, restarted))?;
+        let mut rom = match rom.sync() {
+            Ok(()) => rom,
+            Err(Error::Timeout { .. }) => {
+                // `0xD9` was already sent once and must not be resent. Re-run the
+                // BootROM re-entry settle/probe once when the first sync timed out
+                // right after reboot.
+                let transport =
+                    prepare(rom.into_transport()).map_err(|err| after_write(err, restarted))?;
+                let mut retry_rom = MtkBootRom::new(transport);
+                retry_rom
+                    .sync()
+                    .map_err(|err| after_write(err, restarted))?;
+                retry_rom
+            }
+            Err(err) => return Err(after_write(err, restarted)),
+        };
         let read_back = PartialWrite {
             reached_read_back: true,
             ..restarted
@@ -5699,6 +5718,189 @@ mod tests {
         non_ff_backup[body_len] = 0x00;
         let mismatch_plan = write_plan_unverified(Some(&non_ff_backup), &unverified);
         assert_eq!(mismatch_plan.differing_bytes, None);
+    }
+
+    #[derive(Debug)]
+    struct SyncFaultTransport {
+        inner: Rc<RefCell<FakeDa>>,
+        timeouts_remaining: usize,
+        framing_error_once: bool,
+        in_reentry_sync: bool,
+    }
+
+    impl SyncFaultTransport {
+        fn new(inner: FakeDa, timeouts_remaining: usize, framing_error_once: bool) -> Self {
+            Self {
+                inner: Rc::new(RefCell::new(inner)),
+                timeouts_remaining,
+                framing_error_once,
+                in_reentry_sync: false,
+            }
+        }
+    }
+
+    impl Transport for SyncFaultTransport {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            if self.in_reentry_sync {
+                self.in_reentry_sync = false;
+                if self.timeouts_remaining > 0 {
+                    self.timeouts_remaining -= 1;
+                    return Err(Error::Timeout {
+                        what: String::from("BootROM sync (no 0x5F reply to 0xA0)"),
+                        timeout: Duration::from_secs(5).into(),
+                    });
+                }
+                if self.framing_error_once {
+                    self.framing_error_once = false;
+                    return Err(Error::Framing {
+                        what: String::from("sync probe 0x0A answered 0x0A, expected 0xF5"),
+                        offset: None,
+                    });
+                }
+            }
+            self.inner.borrow_mut().read(buf)
+        }
+
+        fn write_all(&mut self, buf: &[u8]) -> Result<()> {
+            self.inner.borrow_mut().write_all(buf)
+        }
+
+        fn flush(&mut self) -> Result<()> {
+            self.inner.borrow_mut().flush()
+        }
+
+        fn clear_input(&mut self) -> Result<()> {
+            self.inner.borrow_mut().clear_input()
+        }
+
+        fn set_baud(&mut self, baud: u32) -> Result<()> {
+            self.inner.borrow_mut().set_baud(baud)
+        }
+
+        fn set_control_lines(&mut self, asserted: bool) -> Result<()> {
+            self.inner.borrow_mut().set_control_lines(asserted)
+        }
+    }
+
+    #[test]
+    fn verify_written_retries_bootrom_reentry_once_on_sync_timeout_and_succeeds() {
+        let backup = stock_image();
+        let image = patched_image();
+        let mut device = FakeDa::with_firmware(&backup);
+        assert_eq!(
+            enter_download_agent(&mut device).first().copied(),
+            Some(0xC0)
+        );
+        let mut da = DownloadAgent::new(SyncFaultTransport::new(device, 1, false));
+        let pending = da
+            .write(Confirmation::granted(), &backup, &image)
+            .expect("write succeeds");
+
+        let mut prepare_calls = 0usize;
+        let (report, transport) = pending
+            .verify_written_with_policy_returning_transport(
+                da,
+                &image,
+                FLASH_WRITE_START,
+                |mut transport| {
+                    prepare_calls += 1;
+                    transport.inner.borrow_mut().set_modelled(Modelled::BootRom);
+                    transport.in_reentry_sync = true;
+                    Ok(transport)
+                },
+                ReadBackPolicy::Strict,
+            )
+            .expect("second BootROM re-entry + sync + read-back succeeds");
+
+        assert_eq!(prepare_calls, 2);
+        let chip = transport.inner.borrow();
+        assert_eq!(chip.restart_requests(), 1);
+        assert_eq!(report.verified, FLASH_WRITE_LENGTH);
+        assert!(report.restarted);
+        assert_eq!(chip.memory(), &image[..]);
+    }
+
+    #[test]
+    fn verify_written_fails_with_partial_write_when_both_sync_attempts_timeout() {
+        let backup = stock_image();
+        let image = patched_image();
+        let mut device = FakeDa::with_firmware(&backup);
+        assert_eq!(
+            enter_download_agent(&mut device).first().copied(),
+            Some(0xC0)
+        );
+        let transport = SyncFaultTransport::new(device, 2, false);
+        let shared = Rc::clone(&transport.inner);
+        let mut da = DownloadAgent::new(transport);
+        let pending = da
+            .write(Confirmation::granted(), &backup, &image)
+            .expect("write succeeds");
+
+        let mut prepare_calls = 0usize;
+        let err = pending
+            .verify_written_with_policy_returning_transport(
+                da,
+                &image,
+                FLASH_WRITE_START,
+                |mut transport| {
+                    prepare_calls += 1;
+                    transport.inner.borrow_mut().set_modelled(Modelled::BootRom);
+                    transport.in_reentry_sync = true;
+                    Ok(transport)
+                },
+                ReadBackPolicy::Strict,
+            )
+            .expect_err("two consecutive sync timeouts must fail with PartialWrite");
+
+        assert_eq!(prepare_calls, 2);
+        assert_eq!(shared.borrow().restart_requests(), 1);
+        assert!(matches!(err, Error::Timeout { .. }), "got {err}");
+        let msg = err.to_string();
+        assert!(msg.contains("406620 of 406620 bytes"), "got {msg}");
+        assert!(
+            msg.contains("0xD9 (restart) was sent without waiting for a reply"),
+            "got {msg}"
+        );
+        assert!(msg.contains("--recover"), "got {msg}");
+    }
+
+    #[test]
+    fn verify_written_does_not_retry_reentry_on_non_timeout_sync_error() {
+        let backup = stock_image();
+        let image = patched_image();
+        let mut device = FakeDa::with_firmware(&backup);
+        assert_eq!(
+            enter_download_agent(&mut device).first().copied(),
+            Some(0xC0)
+        );
+        let transport = SyncFaultTransport::new(device, 0, true);
+        let shared = Rc::clone(&transport.inner);
+        let mut da = DownloadAgent::new(transport);
+        let pending = da
+            .write(Confirmation::granted(), &backup, &image)
+            .expect("write succeeds");
+
+        let mut prepare_calls = 0usize;
+        let err = pending
+            .verify_written_with_policy_returning_transport(
+                da,
+                &image,
+                FLASH_WRITE_START,
+                |mut transport| {
+                    prepare_calls += 1;
+                    transport.inner.borrow_mut().set_modelled(Modelled::BootRom);
+                    transport.in_reentry_sync = true;
+                    Ok(transport)
+                },
+                ReadBackPolicy::Strict,
+            )
+            .expect_err("non-timeout sync error must fail without retry");
+
+        assert_eq!(prepare_calls, 1);
+        assert_eq!(shared.borrow().restart_requests(), 1);
+        assert!(matches!(err, Error::Framing { .. }), "got {err}");
+        let msg = err.to_string();
+        assert!(msg.contains("406620 of 406620 bytes"), "got {msg}");
     }
 }
 

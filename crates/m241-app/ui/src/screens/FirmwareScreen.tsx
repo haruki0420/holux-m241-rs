@@ -1,3 +1,4 @@
+import { listen } from "@tauri-apps/api/event";
 import { FolderOpen, RefreshCw, ShieldAlert, Usb } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
@@ -6,6 +7,7 @@ import type { DeviceProbeController } from "../hooks/useDeviceProbe";
 import { pickOpenFile, pickSaveFile } from "../lib/dialog";
 import { formatCount, formatHexOffset } from "../lib/format";
 import {
+  FW_PROGRESS_EVENT,
   fwBromRestart,
   fwDaRestart,
   fwDump,
@@ -20,6 +22,7 @@ import {
   type FwInspectDto,
   type FwPatchOutcome,
   type FwProbeDaOutcome,
+  type FwProgressEvent,
   type FwRestartOutcome,
   type PortInfo,
 } from "../lib/ipc";
@@ -92,6 +95,53 @@ const FLASH_MODES: ReadonlyArray<{
   },
 ];
 
+function ProgressPanel({
+  progress,
+  fallbackLabel,
+  fallbackDetail,
+}: {
+  progress: FwProgressEvent | null;
+  fallbackLabel: string;
+  fallbackDetail: string;
+}) {
+  const percent = Math.max(0, Math.min(100, progress?.percent ?? 0));
+  const stageLabel = progress?.stageLabel ?? fallbackLabel;
+  const hasBytes = progress !== null && progress.total > 0;
+  const detailText = hasBytes
+    ? `${formatCount(progress.bytes)} / ${formatCount(progress.total)} バイト${
+        progress.packets > 0 ? `（${formatCount(progress.packets)} パケット）` : ""
+      }`
+    : progress?.stage === "reading_back"
+      ? "全領域を読み戻して照合しています…"
+      : fallbackDetail;
+
+  return (
+    <div
+      className="space-y-2 rounded-lg border border-[var(--dads-border-control)] bg-[var(--dads-surface-50)] p-3 text-[12px]"
+      aria-live="polite"
+    >
+      <div className="flex items-center justify-between gap-2 font-bold text-[var(--dads-ink)]">
+        <span>{stageLabel}</span>
+        <span className="mono tabular-nums">{percent}%</span>
+      </div>
+      <div
+        role="progressbar"
+        aria-label={stageLabel}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={percent}
+        className="h-2 w-full overflow-hidden rounded bg-[var(--dads-surface-100)]"
+      >
+        <div
+          className="h-full bg-[var(--dads-blue)] transition-[width] duration-150"
+          style={{ width: `${percent}%` }}
+        />
+      </div>
+      <div className="mono tabular-nums text-[var(--dads-ink-sub)]">{detailText}</div>
+    </div>
+  );
+}
+
 /**
  * Tab 3: ファームウェア (Backup -> Patch / Select Image & DA -> Inspect & Mode -> Flash).
  *
@@ -106,6 +156,7 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
   const [assumeBrom, setAssumeBrom] = useState(false);
   const [backupPath, setBackupPath] = useState("");
   const [dumping, setDumping] = useState(false);
+  const [dumpProgress, setDumpProgress] = useState<FwProgressEvent | null>(null);
   const [dumpOutcome, setDumpOutcome] = useState<FwDumpOutcome | null>(null);
   const [dumpError, setDumpError] = useState<{ message: string; hint: string | null } | null>(
     null,
@@ -142,6 +193,7 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
   const [riskAgreed, setRiskAgreed] = useState(false);
   const [writeConfirmWord, setWriteConfirmWord] = useState("");
   const [flashing, setFlashing] = useState(false);
+  const [flashProgress, setFlashProgress] = useState<FwProgressEvent | null>(null);
   const [flashOutcome, setFlashOutcome] = useState<FwFlashOutcome | null>(null);
   const [flashError, setFlashError] = useState<{ message: string; hint: string | null } | null>(
     null,
@@ -156,6 +208,17 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
   } | null>(null);
 
   const inspectTicket = useRef(0);
+  const isMountedRef = useRef(true);
+  const progressUnlistenRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      progressUnlistenRef.current?.();
+      progressUnlistenRef.current = null;
+    };
+  }, []);
 
   const runInspect = useCallback(async (img: string, bak: string) => {
     const ticket = inspectTicket.current + 1;
@@ -214,19 +277,48 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
       return;
     }
     setDumping(true);
+    setDumpProgress(null);
     setDumpError(null);
     setDumpOutcome(null);
+    let unlisten: (() => void) | undefined;
     try {
+      try {
+        unlisten = await listen<FwProgressEvent>(FW_PROGRESS_EVENT, (event) => {
+          if (isMountedRef.current && event.payload.operation === "dump") {
+            setDumpProgress(event.payload);
+          }
+        });
+        if (!isMountedRef.current) {
+          unlisten();
+          unlisten = undefined;
+          return;
+        }
+        progressUnlistenRef.current = unlisten;
+      } catch {
+        // Ignore when running outside Tauri webview.
+      }
       const result = await fwDump(port, destination, assumeBrom);
+      if (!isMountedRef.current) {
+        return;
+      }
       setDumpOutcome(result);
       setBackupPath(result.destination);
       if (patchInputPath === "") {
         setPatchInputPath(result.destination);
       }
     } catch (error) {
-      setDumpError(splitError(error));
+      if (isMountedRef.current) {
+        setDumpError(splitError(error));
+      }
     } finally {
-      setDumping(false);
+      unlisten?.();
+      if (progressUnlistenRef.current === unlisten) {
+        progressUnlistenRef.current = null;
+      }
+      if (isMountedRef.current) {
+        setDumping(false);
+        setDumpProgress(null);
+      }
     }
   };
 
@@ -337,6 +429,9 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
 
   const canFlash =
     !flashing &&
+    !dumping &&
+    !probingDa &&
+    !restarting &&
     !isBluetoothPort &&
     port !== "" &&
     imagePath.trim() !== "" &&
@@ -351,9 +446,26 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
       return;
     }
     setFlashing(true);
+    setFlashProgress(null);
     setFlashError(null);
     setFlashOutcome(null);
+    let unlisten: (() => void) | undefined;
     try {
+      try {
+        unlisten = await listen<FwProgressEvent>(FW_PROGRESS_EVENT, (event) => {
+          if (isMountedRef.current && event.payload.operation === "flash") {
+            setFlashProgress(event.payload);
+          }
+        });
+        if (!isMountedRef.current) {
+          unlisten();
+          unlisten = undefined;
+          return;
+        }
+        progressUnlistenRef.current = unlisten;
+      } catch {
+        // Ignore when running outside Tauri webview.
+      }
       const result = await fwFlash({
         port,
         imagePath: imagePath.trim(),
@@ -363,17 +475,29 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
         assumeBrom,
         confirmWord: writeConfirmWord.trim(),
       });
+      if (!isMountedRef.current) {
+        return;
+      }
       setFlashOutcome(result);
       setWriteConfirmWord("");
     } catch (error) {
-      setFlashError(splitError(error));
+      if (isMountedRef.current) {
+        setFlashError(splitError(error));
+      }
     } finally {
-      setFlashing(false);
+      unlisten?.();
+      if (progressUnlistenRef.current === unlisten) {
+        progressUnlistenRef.current = null;
+      }
+      if (isMountedRef.current) {
+        setFlashing(false);
+        setFlashProgress(null);
+      }
     }
   };
 
   const handleBromRestart = async () => {
-    if (restarting || port === "" || isBluetoothPort) {
+    if (restarting || flashing || dumping || probingDa || port === "" || isBluetoothPort) {
       return;
     }
     setRestarting(true);
@@ -390,7 +514,7 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
   };
 
   const handleDaRestart = async () => {
-    if (restarting || port === "" || isBluetoothPort) {
+    if (restarting || flashing || dumping || probingDa || port === "" || isBluetoothPort) {
       return;
     }
     setRestarting(true);
@@ -482,7 +606,7 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
               className="dads-btn"
               data-variant="solid-fill"
               data-size="sm"
-              disabled={dumping || port === "" || isBluetoothPort}
+              disabled={dumping || flashing || probingDa || restarting || port === "" || isBluetoothPort}
               onClick={() => void handleDump()}
             >
               <Usb size={14} strokeWidth={2} aria-hidden="true" />
@@ -500,6 +624,14 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
               <span>既存バックアップを選択</span>
             </button>
           </div>
+
+          {dumping ? (
+            <ProgressPanel
+              progress={dumpProgress}
+              fallbackLabel="バックアップ取得を開始しています…"
+              fallbackDetail="BootROM 接続を準備しています…"
+            />
+          ) : null}
 
           <label className="block space-y-1 text-[12px]">
             <span className="font-bold text-[var(--dads-ink-sub)]">バックアップファイルパス</span>
@@ -1045,6 +1177,14 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
             </button>
           </div>
 
+          {flashing ? (
+            <ProgressPanel
+              progress={flashProgress}
+              fallbackLabel="ファームウェア書き込みを開始しています…"
+              fallbackDetail="BootROM 接続と事前検査を準備しています…"
+            />
+          ) : null}
+
           {flashOutcome ? (
             <div className="space-y-3">
               <DadsBanner type="success" title="ファームウェア書き込みと読み戻し照合が完了しました">
@@ -1139,7 +1279,9 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
                 className="dads-btn"
                 data-variant="outline"
                 data-size="sm"
-                disabled={restarting || port === "" || isBluetoothPort}
+                disabled={
+                  restarting || flashing || dumping || probingDa || port === "" || isBluetoothPort
+                }
                 onClick={() => void handleBromRestart()}
               >
                 <RefreshCw
@@ -1155,7 +1297,9 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
                 className="dads-btn"
                 data-variant="outline"
                 data-size="sm"
-                disabled={restarting || port === "" || isBluetoothPort}
+                disabled={
+                  restarting || flashing || dumping || probingDa || port === "" || isBluetoothPort
+                }
                 onClick={() => void handleDaRestart()}
               >
                 <span>DA 待機状態から再起動</span>
