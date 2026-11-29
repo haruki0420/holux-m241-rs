@@ -48,6 +48,7 @@ async function collectText() {
   for (const [dir, exts] of [
     [join(UI, "src"), SOURCE_EXTENSIONS],
     [join(UI, "..", "src"), new Set([".rs"])],
+    [join(UI, "..", "..", "m241-flash", "src"), new Set([".rs"])],
   ]) {
     for await (const file of walk(dir)) {
       const dot = file.lastIndexOf(".");

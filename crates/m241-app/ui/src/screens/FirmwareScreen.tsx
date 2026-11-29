@@ -427,9 +427,9 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
         ) : (
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--dads-border-control)] bg-[var(--dads-surface-50)] px-3.5 py-2.5 text-[13px]">
-              <div>
+              <div className="min-w-0">
                 <span className="font-bold">対象ポート: </span>
-                <span className="mono font-bold text-[var(--dads-ink)]">{port}</span>
+                <span className="mono min-w-0 break-all font-bold text-[var(--dads-ink)]">{port}</span>
               </div>
               <label className="flex cursor-pointer items-center gap-2 text-[12px] font-bold">
                 <input
@@ -446,7 +446,7 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
                 type="warning"
                 title="Bluetooth SPP ポートではファームウェア操作を実行できません"
               >
-                選択中のポート <span className="mono font-bold">{port}</span> は Bluetooth SPP
+                選択中のポート <span className="mono min-w-0 break-all font-bold">{port}</span> は Bluetooth SPP
                 ポートのため、バックアップ吸い出し・DA 確認・書き込み・ソフト再起動は無効化されています。ファームウェア操作には有線
                 USB ケーブルを接続して選択してください（端末情報とトラックログ取得は Bluetooth でも利用できます）。
               </DadsBanner>
@@ -459,13 +459,13 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
           aria-label="ステップ 1: バックアップ"
           className="space-y-3 border-b border-[var(--dads-border-divider)] pb-6"
         >
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-[16px] font-bold">ステップ 1. バックアップ取得・選択</h2>
             <span
               className={
                 backupPath.trim() !== ""
-                  ? "rounded border border-[var(--dads-success)] bg-[var(--dads-success-bg)] px-2 py-0.5 text-[12px] font-bold text-[var(--dads-success)]"
-                  : "rounded border border-[var(--dads-border-control)] bg-[var(--dads-surface-50)] px-2 py-0.5 text-[12px] font-bold text-[var(--dads-ink-sub)]"
+                  ? "shrink-0 whitespace-nowrap rounded border border-[var(--dads-success)] bg-[var(--dads-success-bg)] px-2 py-0.5 text-[12px] font-bold text-[var(--dads-success)]"
+                  : "shrink-0 whitespace-nowrap rounded border border-[var(--dads-border-control)] bg-[var(--dads-surface-50)] px-2 py-0.5 text-[12px] font-bold text-[var(--dads-ink-sub)]"
               }
             >
               {backupPath.trim() !== "" ? "選択済み" : "未選択"}
@@ -515,7 +515,7 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
           {dumpOutcome ? (
             <DadsBanner type="success" title="バックアップを取得しました">
               <dl className="space-y-1 text-[12px] tabular-nums">
-                <div className="truncate">
+                <div className="break-all" title={dumpOutcome.destination}>
                   保存先: <span className="mono font-bold">{dumpOutcome.destination}</span>
                 </div>
                 <div>
@@ -530,7 +530,7 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
                         : "未適用"}
                   </span>
                 </div>
-                <div className="truncate">
+                <div className="break-all" title={dumpOutcome.sha256}>
                   SHA-256: <span className="mono">{dumpOutcome.sha256}</span>
                 </div>
               </dl>
@@ -564,7 +564,7 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
                 placeholder="パッチ元バックアップ (.bin)"
                 value={patchInputPath || backupPath}
                 onChange={(event) => setPatchInputPath(event.target.value)}
-                className="dads-field mono min-w-0 flex-1 text-[12px]"
+                className="dads-field mono min-w-[220px] flex-1 text-[12px]"
               />
               <button
                 type="button"
@@ -590,7 +590,7 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
             {patchOutcome ? (
               <DadsBanner type="success" title="パッチ済みイメージを作成しました">
                 <div className="space-y-1 text-[12px] tabular-nums">
-                  <div className="truncate">
+                  <div className="break-all" title={patchOutcome.outputPath}>
                     出力: <span className="mono font-bold">{patchOutcome.outputPath}</span>
                   </div>
                   <div>
@@ -600,7 +600,7 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
                       {patchOutcome.changedOffsets.map(formatHexOffset).join(", ")}
                     </span>
                   </div>
-                  <div className="truncate">
+                  <div className="break-all" title={patchOutcome.sha256}>
                     SHA-256: <span className="mono">{patchOutcome.sha256}</span>
                   </div>
                 </div>
@@ -713,23 +713,23 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
 
                 {probeOutcome ? (
                   <DadsBanner type="success" title="DA 接続確認に成功しました">
-                    <dl className="grid grid-cols-2 gap-x-4 gap-y-1 tabular-nums">
-                      <div>
-                        ポート: <span className="mono font-bold">{probeOutcome.port}</span>
+                    <dl className="grid grid-cols-1 gap-x-4 gap-y-1 tabular-nums sm:grid-cols-2">
+                      <div className="min-w-0">
+                        ポート: <span className="mono break-all font-bold">{probeOutcome.port}</span>
                       </div>
-                      <div>
+                      <div className="min-w-0">
                         DA バージョン: <span className="mono font-bold">{probeOutcome.daVersion}</span>
                       </div>
-                      <div>
+                      <div className="min-w-0">
                         フラッシュ ID: <span className="mono font-bold">{probeOutcome.flashId}</span>
                       </div>
-                      <div>
+                      <div className="min-w-0">
                         容量:{" "}
                         <span className="mono font-bold">
                           {formatCount(probeOutcome.flashSizeBytes)} B
                         </span>
                       </div>
-                      <div>
+                      <div className="min-w-0">
                         Mfr / Dev:{" "}
                         <span className="mono font-bold">
                           {formatHexOffset(probeOutcome.flashManufacturer)} /{" "}
@@ -756,14 +756,14 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
           aria-label="ステップ 3: 書き込みモードと自動検査結果"
           className="space-y-4 border-b border-[var(--dads-border-divider)] pb-6"
         >
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-[16px] font-bold">
               ステップ 3. 事前検査結果と書き込みモード選択
             </h2>
             {imagePath.trim() !== "" ? (
               <button
                 type="button"
-                className="dads-btn"
+                className="dads-btn shrink-0 whitespace-nowrap"
                 data-variant="neutral"
                 data-size="xs"
                 disabled={inspecting}
@@ -797,11 +797,11 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
               >
                 <div className="space-y-1.5 text-[12px] tabular-nums">
                   <div className="grid grid-cols-1 gap-1 sm:grid-cols-2">
-                    <div>
+                    <div className="min-w-0">
                       イメージサイズ:{" "}
                       <span className="mono font-bold">{formatCount(inspect.imageBytes)} B</span>
                     </div>
-                    <div>
+                    <div className="min-w-0">
                       実書込サイズ:{" "}
                       <span className="mono font-bold">
                         {inspect.payloadBytes === null
@@ -809,7 +809,7 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
                           : `${formatCount(inspect.payloadBytes)} B`}
                       </span>
                     </div>
-                    <div>
+                    <div className="min-w-0">
                       末尾 CRC-32:{" "}
                       <span
                         className={
@@ -821,11 +821,11 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
                         {formatCrc32Status(inspect.crc32Status)}
                       </span>
                     </div>
-                    <div>
+                    <div className="min-w-0">
                       プロファイル:{" "}
                       <span className="mono font-bold">{inspect.profile ?? "未判定"}</span>
                     </div>
-                    <div>
+                    <div className="min-w-0">
                       ARM 先頭ベクタ:{" "}
                       <span
                         className={
@@ -837,7 +837,7 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
                         {inspect.armVectorOk ? "検出（正常）" : "不一致"}
                       </span>
                     </div>
-                    <div>
+                    <div className="min-w-0">
                       WNRO パッチ状態:{" "}
                       <span className="font-bold">
                         {inspect.wnroPatched === null
@@ -847,7 +847,7 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
                             : "未適用（ stock ）"}
                       </span>
                     </div>
-                    <div>
+                    <div className="min-w-0">
                       公式ベンダー一致:{" "}
                       <span className="font-bold">
                         {inspect.isVendorV113
@@ -857,7 +857,7 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
                             : "非公式 / 変更済み"}
                       </span>
                     </div>
-                    <div>
+                    <div className="min-w-0">
                       バックアップ差分:{" "}
                       <span className="mono font-bold">
                         {inspect.diffCount === null
@@ -871,11 +871,14 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
                       </span>
                     </div>
                   </div>
-                  <div className="truncate border-t border-[var(--dads-border-divider)] pt-1">
+                  <div
+                    className="break-all border-t border-[var(--dads-border-divider)] pt-1"
+                    title={inspect.imageSha256}
+                  >
                     イメージ SHA-256: <span className="mono">{inspect.imageSha256}</span>
                   </div>
                   {inspect.backupSha256 ? (
-                    <div className="truncate">
+                    <div className="break-all" title={inspect.backupSha256}>
                       バックアップ SHA-256: <span className="mono">{inspect.backupSha256}</span>
                     </div>
                   ) : null}
@@ -983,17 +986,18 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
 
           <div className="rounded-lg border border-[var(--dads-border-control)] bg-[var(--dads-surface-50)] p-3.5 text-[12px] space-y-1">
             <div>
-              ポート: <span className="mono font-bold">{port || "未選択"}</span> · モード:{" "}
+              ポート:{" "}
+              <span className="mono min-w-0 break-all font-bold">{port || "未選択"}</span> · モード:{" "}
               <span className="mono font-bold">{mode}</span>
               {assumeBrom ? " (BootROM 前提)" : ""}
             </div>
-            <div className="truncate">
+            <div className="break-all" title={backupPath || undefined}>
               バックアップ: <span className="mono font-bold">{backupPath || "未選択"}</span>
             </div>
-            <div className="truncate">
+            <div className="break-all" title={imagePath || undefined}>
               書き込みイメージ: <span className="mono font-bold">{imagePath || "未選択"}</span>
             </div>
-            <div className="truncate">
+            <div className="break-all" title={daPath || undefined}>
               DA ファイル: <span className="mono font-bold">{daPath || "未選択"}</span>
             </div>
           </div>
@@ -1045,37 +1049,37 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
             <div className="space-y-3">
               <DadsBanner type="success" title="ファームウェア書き込みと読み戻し照合が完了しました">
                 <dl className="grid grid-cols-1 gap-1 text-[12px] tabular-nums sm:grid-cols-2">
-                  <div>
-                    ポート: <span className="mono font-bold">{flashOutcome.port}</span>
+                  <div className="min-w-0">
+                    ポート: <span className="mono break-all font-bold">{flashOutcome.port}</span>
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     モード: <span className="mono font-bold">{flashOutcome.mode}</span>
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     書き込みバイト数:{" "}
                     <span className="mono font-bold">
                       {formatCount(flashOutcome.bytesWritten)} B
                     </span>
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     所要時間:{" "}
                     <span className="mono font-bold">
                       {(flashOutcome.elapsedMs / 1000).toFixed(1)} 秒
                     </span>
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     読み戻し照合:{" "}
                     <span className="font-bold text-[var(--dads-success)]">
                       {flashOutcome.verifiedReadBack ? "一致" : "不一致"}
                     </span>
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     個体データ復元バイト数 (restoredPerUnitBytes):{" "}
                     <span className="mono font-bold">
                       {formatCount(flashOutcome.restoredPerUnitBytes)} B
                     </span>
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     書き込み後ソフト再起動:{" "}
                     <span
                       className={
@@ -1089,14 +1093,14 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
                         : "未完了（下の復旧再起動または電池抜き差しが必要）"}
                     </span>
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     Bluetooth MAC 保護:{" "}
                     <span className="mono font-bold">
                       {formatBtMacMethod(flashOutcome.btMacMethod)}
                       {flashOutcome.btMac ? ` (${flashOutcome.btMac})` : ""}
                     </span>
                   </div>
-                  <div className="truncate sm:col-span-2">
+                  <div className="min-w-0 break-all sm:col-span-2" title={flashOutcome.imageSha256}>
                     イメージ SHA-256: <span className="mono">{flashOutcome.imageSha256}</span>
                   </div>
                 </dl>
@@ -1160,8 +1164,8 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
             {restartOutcome ? (
               <DadsBanner type="success" title="ソフト再起動コマンドを送信しました">
                 <p className="text-[12px]">
-                  ポート <span className="mono font-bold">{restartOutcome.port}</span> へ{" "}
-                  <span className="mono font-bold">{restartOutcome.method}</span> を実行しました。
+                  ポート <span className="mono break-all font-bold">{restartOutcome.port}</span> へ{" "}
+                  <span className="mono break-all font-bold">{restartOutcome.method}</span> を実行しました。
                 </p>
               </DadsBanner>
             ) : null}
