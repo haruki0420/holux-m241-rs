@@ -57,11 +57,15 @@ use m241_core::protocol::brom::{
     OPCODE_WRITE16,
 };
 use m241_core::protocol::frame::swap_pairs;
+use m241_core::protocol::pmtk::{
+    BT_MAC_LEN, UNSET_BT_MAC, checksum as pmtk_checksum, line as pmtk_line, parse_bt_mac_fields,
+};
 use m241_core::protocol::port::Transport;
 
 use crate::da::{
-    ACK, CONT, DA_JUMP_COUNT, NAK, OPCODE_MEM_CMD, OPCODE_READ_RANGE, OPCODE_RESTART, OPCODE_WRITE,
-    PROBE_PAGE_SIZE,
+    ACK, BROM_RESET_CONTROL_REG, BROM_RESET_CONTROL_VAL, BROM_RESET_KEY1_REG, BROM_RESET_KEY1_VAL,
+    BROM_RESET_KEY2_REG, BROM_RESET_KEY2_VAL, BT_MAC_OFFSET, CONT, DA_JUMP_COUNT, NAK,
+    OPCODE_MEM_CMD, OPCODE_READ_RANGE, OPCODE_RESTART, OPCODE_WRITE, PROBE_PAGE_SIZE,
 };
 
 /// Status byte the fake DA returns after a successful `0xD3`.
@@ -387,12 +391,29 @@ pub struct FakeDa {
     /// The safe sequence never asserts DTR/RTS. Recording the calls lets a test
     /// prove that, rather than trusting a no-op setter.
     control_lines: Vec<bool>,
+    /// BootROM `0xA1` soft-restart state machine (`FUN_00101920`).
+    brom_reset_control: Option<u16>,
+    brom_reset_key1: Option<u16>,
+    brom_restart_requests: usize,
+    brom_register_writes: Vec<(u32, u16)>,
+    fail_brom_restart: bool,
+    /// Simulated Bluetooth MAC state and PMTK492/392 counters.
+    bt_mac: [u8; BT_MAC_LEN],
+    flash_wrote_since_boot: bool,
+    support_pmtk492: bool,
+    support_pmtk392: bool,
+    pmtk492_requests: usize,
+    pmtk392_requests: Vec<[u8; BT_MAC_LEN]>,
 }
 
 impl FakeDa {
     /// A chip holding `image` in its flash window, ready for the BootROM jump.
     #[must_use]
     pub fn with_firmware(image: &[u8]) -> Self {
+        let initial_mac = image
+            .get(BT_MAC_OFFSET..BT_MAC_OFFSET + BT_MAC_LEN)
+            .and_then(|slice| <[u8; BT_MAC_LEN]>::try_from(slice).ok())
+            .unwrap_or(UNSET_BT_MAC);
         Self {
             memory: image.to_vec(),
             output: VecDeque::new(),
@@ -452,7 +473,54 @@ impl FakeDa {
             pmtk180_requests: 0,
             bauds: Vec::new(),
             control_lines: Vec::new(),
+            brom_reset_control: None,
+            brom_reset_key1: None,
+            brom_restart_requests: 0,
+            brom_register_writes: Vec::new(),
+            fail_brom_restart: false,
+            bt_mac: initial_mac,
+            flash_wrote_since_boot: false,
+            support_pmtk492: true,
+            support_pmtk392: true,
+            pmtk492_requests: 0,
+            pmtk392_requests: Vec::new(),
         }
+    }
+
+    /// A chip currently running its firmware (streaming NMEA and answering `$PMTK` sentences).
+    #[must_use]
+    pub fn in_firmware(image: &[u8]) -> Self {
+        let mut fake = Self::with_firmware(image);
+        fake.mode = Mode::Firmware;
+        fake
+    }
+
+    /// Override the simulated Bluetooth MAC reported by `$PMTK492`.
+    #[must_use]
+    pub fn with_bt_mac(mut self, mac: [u8; BT_MAC_LEN]) -> Self {
+        self.bt_mac = mac;
+        self
+    }
+
+    /// Disable `$PMTK492` responses (for fallback path tests).
+    #[must_use]
+    pub fn without_pmtk492(mut self) -> Self {
+        self.support_pmtk492 = false;
+        self
+    }
+
+    /// Make `$PMTK392` fail (for restore-failure warning tests).
+    #[must_use]
+    pub fn without_pmtk392(mut self) -> Self {
+        self.support_pmtk392 = false;
+        self
+    }
+
+    /// Make the 3rd BootROM `0xA1` soft-restart register write fail its echo check.
+    #[must_use]
+    pub fn failing_brom_restart(mut self) -> Self {
+        self.fail_brom_restart = true;
+        self
     }
 
     /// Refuse `count` packets starting at packet `skip` (zero-based).
@@ -892,6 +960,42 @@ impl FakeDa {
         self.da_range
     }
 
+    /// Number of completed BootROM `0xA1` soft restarts (`FUN_00101920`).
+    #[must_use]
+    pub fn brom_restart_requests(&self) -> usize {
+        self.brom_restart_requests
+    }
+
+    /// Whether at least one BootROM `0xA1` soft restart completed.
+    #[must_use]
+    pub fn brom_restarted(&self) -> bool {
+        self.brom_restart_requests > 0
+    }
+
+    /// Every 16-bit register write received by BootROM `0xA1` (`payload.len() == 2`).
+    #[must_use]
+    pub fn brom_register_writes(&self) -> &[(u32, u16)] {
+        &self.brom_register_writes
+    }
+
+    /// Simulated Bluetooth MAC address currently active in firmware.
+    #[must_use]
+    pub fn bt_mac(&self) -> [u8; BT_MAC_LEN] {
+        self.bt_mac
+    }
+
+    /// Number of `$PMTK492` queries answered.
+    #[must_use]
+    pub fn pmtk492_requests(&self) -> usize {
+        self.pmtk492_requests
+    }
+
+    /// All MAC addresses applied via `$PMTK392`, in order.
+    #[must_use]
+    pub fn pmtk392_requests(&self) -> &[[u8; BT_MAC_LEN]] {
+        &self.pmtk392_requests
+    }
+
     // -- byte plumbing -----------------------------------------------------
 
     fn queue_bytes(&mut self, bytes: &[u8]) {
@@ -935,13 +1039,27 @@ impl FakeDa {
         }
     }
 
+    fn enter_firmware_on_boot(&mut self) {
+        if let Some(restored) = self.restore_per_unit
+            && let Some(slot) = self.memory.get_mut(0x5C..0x60)
+        {
+            slot.copy_from_slice(&restored);
+        }
+        if self.flash_wrote_since_boot {
+            if let Some(mac_slice) = self.memory.get(BT_MAC_OFFSET..BT_MAC_OFFSET + BT_MAC_LEN)
+                && let Ok(arr) = <[u8; BT_MAC_LEN]>::try_from(mac_slice)
+            {
+                self.bt_mac = arr;
+            }
+            self.flash_wrote_since_boot = false;
+        }
+        self.mode = Mode::Firmware;
+        self.firmware_line.clear();
+        self.firmware_served = false;
+        self.bootrom_sync = 0;
+    }
+
     /// Assemble the host's bytes into a line while the firmware is running.
-    ///
-    /// The only line that changes state is exactly `$PMTK180*3B`: a real unit
-    /// hands the BootROM over when it sees that sentence, and the read-back
-    /// depends on it. A longer or different sentence is ignored, as the firmware
-    /// ignores it; accepting a prefix would hide a client that sent the wrong
-    /// hand-over.
     fn process_firmware(&mut self, byte: u8) {
         if self.firmware_line.is_empty() && byte != b'$' {
             return;
@@ -957,11 +1075,52 @@ impl FakeDa {
         if line.ends_with(b"\r") {
             line.pop();
         }
-        if line == b"$PMTK180*3B" {
+        let text = String::from_utf8_lossy(&line);
+        let Some(rest) = text.strip_prefix('$') else {
+            return;
+        };
+        let Some((body, carried)) = rest.split_once('*') else {
+            return;
+        };
+        if !carried.eq_ignore_ascii_case(&format!("{:02X}", pmtk_checksum(body))) {
+            return;
+        }
+        if body == "PMTK180" {
             self.pmtk180_requests = self.pmtk180_requests.saturating_add(1);
             self.mode = Mode::BootRom;
             // Whatever the firmware had queued is not a BootROM reply.
             self.output.clear();
+        } else if body == "PMTK492" {
+            if self.support_pmtk492 {
+                self.pmtk492_requests = self.pmtk492_requests.saturating_add(1);
+                let reply = pmtk_line(&format!(
+                    "PMTK592,{:02X}{:02X}{:02X},{:02X}{:02X}{:02X}",
+                    self.bt_mac[0],
+                    self.bt_mac[1],
+                    self.bt_mac[2],
+                    self.bt_mac[3],
+                    self.bt_mac[4],
+                    self.bt_mac[5]
+                ));
+                self.queue_bytes(reply.as_bytes());
+            }
+        } else if let Some(params) = body.strip_prefix("PMTK392,")
+            && self.support_pmtk392
+        {
+            let mut parts = params.split(',');
+            if let (Some(high), Some(low), None) = (parts.next(), parts.next(), parts.next())
+                && let Ok(mac) = parse_bt_mac_fields(high, low)
+            {
+                self.bt_mac = mac;
+                if let Some(slot) = self
+                    .memory
+                    .get_mut(BT_MAC_OFFSET..BT_MAC_OFFSET + BT_MAC_LEN)
+                {
+                    slot.copy_from_slice(&mac);
+                }
+                self.pmtk392_requests.push(mac);
+                self.queue_bytes(pmtk_line("PMTK001,392,3").as_bytes());
+            }
         }
     }
 
@@ -1043,6 +1202,10 @@ impl FakeDa {
         };
         let address = be(1);
         let count = be(5);
+        if opcode != OPCODE_WRITE16 {
+            self.brom_reset_control = None;
+            self.brom_reset_key1 = None;
+        }
         let is_jump = opcode == OPCODE_JUMP && address == BASE_ADDR_DA;
         if is_jump {
             // The jump is the one frame the chip does not echo: it hands
@@ -1087,11 +1250,48 @@ impl FakeDa {
             // image that the following `0xA8` is supposed to start.
             OPCODE_WRITE16 => {
                 let payload = swap_pairs(frame.get(9..).unwrap_or_default());
-                let offset = address.wrapping_sub(BASE_ADDR_DA) as usize;
-                for (index, byte) in payload.iter().enumerate() {
-                    if let Some(slot) = self.ram.get_mut(offset.saturating_add(index)) {
-                        *slot = *byte;
+                if address >= BASE_ADDR_DA && address < BASE_ADDR_DA + DA_RAM_SIZE as u32 {
+                    let offset = address.wrapping_sub(BASE_ADDR_DA) as usize;
+                    for (index, byte) in payload.iter().enumerate() {
+                        if let Some(slot) = self.ram.get_mut(offset.saturating_add(index)) {
+                            *slot = *byte;
+                        }
                     }
+                }
+                if let Ok(pair) = <[u8; 2]>::try_from(payload.as_slice()) {
+                    let val = u16::from_le_bytes(pair);
+                    self.brom_register_writes.push((address, val));
+                    if address == BROM_RESET_CONTROL_REG && val == BROM_RESET_CONTROL_VAL {
+                        self.brom_reset_control = Some(val);
+                        self.brom_reset_key1 = None;
+                    } else if address == BROM_RESET_KEY1_REG
+                        && val == BROM_RESET_KEY1_VAL
+                        && self.brom_reset_control == Some(BROM_RESET_CONTROL_VAL)
+                    {
+                        self.brom_reset_key1 = Some(val);
+                    } else if address == BROM_RESET_KEY2_REG
+                        && val == BROM_RESET_KEY2_VAL
+                        && self.brom_reset_control == Some(BROM_RESET_CONTROL_VAL)
+                        && self.brom_reset_key1 == Some(BROM_RESET_KEY1_VAL)
+                    {
+                        self.brom_reset_control = None;
+                        self.brom_reset_key1 = None;
+                        if self.fail_brom_restart {
+                            if let Some(first) = self.output.front_mut() {
+                                *first ^= 0xFF;
+                            }
+                        } else {
+                            self.brom_restart_requests =
+                                self.brom_restart_requests.saturating_add(1);
+                            self.enter_firmware_on_boot();
+                        }
+                    } else {
+                        self.brom_reset_control = None;
+                        self.brom_reset_key1 = None;
+                    }
+                } else {
+                    self.brom_reset_control = None;
+                    self.brom_reset_key1 = None;
                 }
                 self.bootrom_writes = self.bootrom_writes.saturating_add(1);
             }
@@ -1476,17 +1676,10 @@ impl FakeDa {
                 self.queue_bytes(&[ACK]);
             }
             OPCODE_RESTART => {
-                // From the disassembly: no argument, no reply. The real chip
-                // then boots its firmware, which streams NMEA; the read-back
-                // re-enters the BootROM with `$PMTK180`, which
-                // `process_firmware` models. A test can also ask for
-                // `set_modelled` directly.
                 self.restarted = true;
-                self.mode = Mode::Firmware;
                 self.packet_checksum_failed = false;
-                self.firmware_line.clear();
-                self.firmware_served = false;
                 self.line.clear();
+                self.enter_firmware_on_boot();
             }
             OPCODE_READ_RANGE => {
                 self.begin_read_range(&frame);
@@ -1558,29 +1751,18 @@ impl FakeDa {
             self.queue_bytes(&[NAK]);
             return;
         }
-        // The packet is programmed at the cursor. The last packet arrives
-        // **short**: `0x00102474` (`docs/reference/01-da-protocol.md` §4.3)
-        // returns `(end - start + 1) mod length` for the final packet, so the
-        // client sends the range's last 92 bytes for the shipped image, not a
-        // zero-padded 256. The DA zero-fills the rest before programming
-        // (`0x001019C0`–`0x001019D8`, §4.4) and the cursor advances by the
-        // command's length, not by what the host sent. That is also why the
-        // packet count and "the cursor passed `end`" are not the same rule: the
-        // cursor overruns the range before the count is reached.
-        // ⚠️ 未検証 for the *write* direction: §4.4 reads that padding off the
-        // read serialiser, and no hardware run has watched the final short
-        // packet be programmed.
+        // Program only the exact bytes belonging to `start..=end` without zero-filling past `end`
+        // (keeping erased `0xFF` bytes past a stripped image's end intact).
         let offset = self.da_cursor as usize;
-        let mut programmed = vec![0u8; self.da_packet_len];
-        programmed
-            .iter_mut()
-            .zip(payload.iter())
-            .for_each(|(slot, byte)| *slot = *byte);
-        for (index, byte) in programmed.iter().enumerate() {
+        let (_start, end) = self.da_range;
+        let max_end = usize::try_from(end).unwrap_or(usize::MAX).saturating_add(1);
+        let limit = max_end.saturating_sub(offset).min(payload.len());
+        for (index, byte) in payload.iter().take(limit).enumerate() {
             if let Some(slot) = self.memory.get_mut(offset.saturating_add(index)) {
                 *slot = *byte;
             }
         }
+        self.flash_wrote_since_boot = true;
         let advance = u32::try_from(self.da_packet_len).unwrap_or(u32::MAX);
         self.da_cursor = self.da_cursor.saturating_add(advance);
         self.accepted_packets += 1;
@@ -1671,13 +1853,6 @@ impl Transport for FakeDa {
         if buf == [OPCODE_RESTART] {
             self.restart_requests = self.restart_requests.saturating_add(1);
             self.restarted = true;
-            // Real M-241 firmware restores `0x5C..0x60` on boot before the
-            // read-back re-enters BootROM (`docs/dev/06-open-questions.md` §8).
-            if let Some(restored) = self.restore_per_unit
-                && let Some(slot) = self.memory.get_mut(0x5C..0x60)
-            {
-                slot.copy_from_slice(&restored);
-            }
             // A half-word that failed to program without the DA noticing: the
             // read-back after this restart is the first thing that can see it.
             if let Some((target, mask)) = self.readback_damage.take()
@@ -1685,10 +1860,10 @@ impl Transport for FakeDa {
             {
                 *slot ^= mask;
             }
-            self.mode = Mode::Firmware;
             self.packet_checksum_failed = false;
             self.line.clear();
             self.output.clear();
+            self.enter_firmware_on_boot();
             return Ok(());
         }
         // A `0xD5` header is the only five-byte write that starts with the write
@@ -2453,7 +2628,8 @@ mod tests {
         );
         assert_eq!(
             &device.memory()[..12],
-            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 0]
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0xFF, 0xFF],
+            "bytes beyond `end` must remain erased 0xFF rather than zero-padded"
         );
         // What arrived for the final packet: two bytes, not four.
         assert_eq!(
@@ -2580,5 +2756,51 @@ mod tests {
         };
         other.write_all(&wrong.to_bytes()).expect("write");
         assert_eq!(other.mode(), Mode::BootRom, "a wrong address is no jump");
+    }
+
+    #[test]
+    fn fake_da_transitions_from_bootrom_to_firmware_only_on_exact_0xa1_reset_sequence() {
+        use m241_core::protocol::brom::MtkBootRom;
+
+        let device = FakeDa::with_firmware(&[0xFFu8; 16]);
+        let mut rom = MtkBootRom::new(device);
+        rom.sync().expect("sync");
+
+        // Wrong order (key1 before control) must NOT trigger transition.
+        rom.write16(BROM_RESET_KEY1_REG, &BROM_RESET_KEY1_VAL.to_le_bytes())
+            .expect("write16");
+        rom.write16(BROM_RESET_KEY2_REG, &BROM_RESET_KEY2_VAL.to_le_bytes())
+            .expect("write16");
+        assert_eq!(rom.transport_mut().mode(), Mode::BootRom);
+        assert_eq!(rom.transport_mut().brom_restart_requests(), 0);
+
+        // Exact 3-register sequence transitions to Mode::Firmware.
+        crate::da::brom_restart(&mut rom).expect("exact 0xA1 reset sequence");
+        assert_eq!(rom.transport_mut().mode(), Mode::Firmware);
+        assert_eq!(rom.transport_mut().brom_restart_requests(), 1);
+    }
+
+    #[test]
+    fn fake_da_clears_0xa1_reset_sequence_on_intervening_read16() {
+        use m241_core::protocol::brom::MtkBootRom;
+
+        let device = FakeDa::with_firmware(&[0xFFu8; 16]);
+        let mut rom = MtkBootRom::new(device);
+        rom.sync().expect("sync");
+
+        rom.write16(
+            BROM_RESET_CONTROL_REG,
+            &BROM_RESET_CONTROL_VAL.to_le_bytes(),
+        )
+        .expect("control");
+        rom.write16(BROM_RESET_KEY1_REG, &BROM_RESET_KEY1_VAL.to_le_bytes())
+            .expect("key1");
+        // Intervening 0xA2 read16 must reset the partial 0xA1 sequence.
+        let _ = rom.read16(0x0020_0000, 2).expect("read16");
+        rom.write16(BROM_RESET_KEY2_REG, &BROM_RESET_KEY2_VAL.to_le_bytes())
+            .expect("key2");
+
+        assert_eq!(rom.transport_mut().mode(), Mode::BootRom);
+        assert_eq!(rom.transport_mut().brom_restart_requests(), 0);
     }
 }

@@ -33,7 +33,9 @@ pub fn run() {
             commands::fw_patch,
             commands::fw_inspect,
             commands::fw_probe_da,
-            commands::fw_flash
+            commands::fw_flash,
+            commands::fw_brom_restart,
+            commands::fw_da_restart
         ])
         .run(tauri::generate_context!())
         .unwrap_or_else(|error| {

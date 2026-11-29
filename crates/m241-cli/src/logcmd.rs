@@ -2002,12 +2002,14 @@ mod tests {
             PortEntry {
                 name: String::from("/dev/ttyUSB0"),
                 cable: Some(crate::link::Cable::Cp210x),
+                kind: m241_core::protocol::port::PortKind::Usb,
                 likely: true,
                 description: None,
             },
             PortEntry {
                 name: String::from("/dev/ttyUSB1"),
                 cable: Some(crate::link::Cable::Cp210x),
+                kind: m241_core::protocol::port::PortKind::Usb,
                 likely: true,
                 description: None,
             },

@@ -621,11 +621,10 @@ struct CentralEntry<'a> {
 
 /// Compute the IEEE 802.3 / PKZIP CRC-32 of `bytes`.
 ///
-/// `pub(crate)`: the ZIP writer here and the tests are the only users, and a
-/// public CRC would be a promise to keep a general checksum tool that the crate
-/// does not otherwise need.
+/// Shared with `crate::firmware` for distribution trailer verification as well
+/// as the KMZ ZIP writer.
 #[must_use]
-pub(crate) fn crc32_ieee(bytes: &[u8]) -> u32 {
+pub fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in bytes {
         crc ^= u32::from(byte);

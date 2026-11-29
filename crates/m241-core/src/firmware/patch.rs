@@ -81,13 +81,14 @@ pub fn plan(image: &FirmwareImage) -> Result<PatchPlan> {
 ///
 /// As [`plan`], minus the identification failure.
 pub fn plan_for(image: &FirmwareImage, profile: &'static FirmwareProfile) -> Result<PatchPlan> {
-    if image.len() != profile.size {
+    if image.len() != profile.size && image.len() != profile.body_size() {
         return Err(Error::Firmware {
             message: format!(
-                "image is {} bytes; profile {} is {} bytes",
+                "image is {} bytes; profile {} is {} bytes (or {} bytes without trailer)",
                 image.len(),
                 profile.name,
-                profile.size
+                profile.size,
+                profile.body_size()
             ),
             offset: None,
         });

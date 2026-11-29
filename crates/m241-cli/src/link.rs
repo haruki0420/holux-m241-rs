@@ -12,7 +12,7 @@
 
 use std::fmt;
 
-use m241_core::protocol::port::Transport;
+use m241_core::protocol::port::{PortKind, Transport, is_bluetooth_port, is_bluetooth_port_name};
 use m241_core::protocol::{PmtkClient, Port};
 
 use crate::Timings;
@@ -60,6 +60,8 @@ pub struct PortEntry {
     pub likely: bool,
     /// The OS description, when it has one.
     pub description: Option<String>,
+    /// Transport family (`Usb`, `Pci`, `Bluetooth`, `Unknown`).
+    pub kind: PortKind,
 }
 
 /// Classify a port from the USB ids and the OS's description strings.
@@ -198,22 +200,32 @@ impl Links for SystemLinks {
                         cable,
                         likely,
                         description: usb.product.clone().or_else(|| usb.manufacturer.clone()),
+                        kind: PortKind::Usb,
                     }
                 }
-                other => PortEntry {
-                    name: port.port_name,
-                    cable: None,
-                    likely: false,
-                    // `PciPort` / `BluetoothPort` / `Unknown` carry no text of
-                    // their own; the OS name is all there is.
-                    description: match other {
-                        serialport::SerialPortType::BluetoothPort => {
-                            Some(String::from("bluetooth"))
-                        }
-                        serialport::SerialPortType::PciPort => Some(String::from("pci")),
-                        _ => None,
-                    },
-                },
+                other => {
+                    let kind = match other {
+                        serialport::SerialPortType::BluetoothPort => PortKind::Bluetooth,
+                        serialport::SerialPortType::PciPort => PortKind::Pci,
+                        _ if is_bluetooth_port_name(&port.port_name) => PortKind::Bluetooth,
+                        _ => PortKind::Unknown,
+                    };
+                    PortEntry {
+                        name: port.port_name,
+                        cable: None,
+                        likely: false,
+                        // `PciPort` / `BluetoothPort` / `Unknown` carry no text of
+                        // their own; the OS name is all there is.
+                        description: match other {
+                            serialport::SerialPortType::BluetoothPort => {
+                                Some(String::from("bluetooth"))
+                            }
+                            serialport::SerialPortType::PciPort => Some(String::from("pci")),
+                            _ => None,
+                        },
+                        kind,
+                    }
+                }
             })
             .collect();
         // Likely cables first, OS order kept inside each group.
@@ -260,6 +272,30 @@ pub fn resolve(links: &dyn Links, spec: &str) -> m241_core::Result<String> {
             ),
         }),
     }
+}
+
+/// Refuse BootROM/DA firmware operations on Bluetooth SPP ports (`kind == "bluetooth"`
+/// or `/dev/rfcomm*`), before opening any serial port.
+///
+/// # Errors
+///
+/// [`m241_core::Error::Safety`] when the resolved port is a Bluetooth SPP link.
+pub fn ensure_wired_firmware_port(links: &dyn Links, port: &str) -> m241_core::Result<()> {
+    let listed_kind = links.ports().ok().and_then(|ports| {
+        ports
+            .into_iter()
+            .find(|entry| entry.name.eq_ignore_ascii_case(port))
+            .map(|e| e.kind)
+    });
+    if is_bluetooth_port(port, listed_kind) {
+        return Err(m241_core::Error::Safety {
+            reason: format!(
+                "refusing firmware BootROM/DA operation on Bluetooth SPP port `{port}`: \
+                 firmware dump, probe, flash, and restart require a wired USB-serial cable"
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Open the PMTK channel to a unit at NMEA baud with the session's timeouts.
@@ -383,12 +419,14 @@ mod tests {
                 cable: Some(Cable::Cp210x),
                 likely: true,
                 description: None,
+                kind: PortKind::Usb,
             },
             PortEntry {
                 name: String::from("/dev/ttyUSB1"),
                 cable: Some(Cable::Cp210x),
                 likely: true,
                 description: None,
+                kind: PortKind::Usb,
             },
         ]);
         assert_eq!(
@@ -398,5 +436,29 @@ mod tests {
         assert!(resolve(&ambiguous, "auto").is_err());
         assert!(resolve(&ambiguous, "AUTO").is_err());
         assert!(resolve(&ambiguous, "").is_err());
+    }
+
+    #[test]
+    fn ensure_wired_firmware_port_refuses_bluetooth_kind_case_insensitively() {
+        let links = crate::testing::FakePorts::with_ports(vec![
+            PortEntry {
+                name: String::from("COM5"),
+                cable: None,
+                likely: false,
+                description: Some(String::from("bluetooth")),
+                kind: PortKind::Bluetooth,
+            },
+            PortEntry {
+                name: String::from("COM3"),
+                cable: Some(Cable::Cp210x),
+                likely: true,
+                description: None,
+                kind: PortKind::Usb,
+            },
+        ]);
+        let err = ensure_wired_firmware_port(&links, "com5")
+            .expect_err("lowercase com5 must match listed COM5 Bluetooth port");
+        assert!(matches!(err, m241_core::error::Error::Safety { .. }));
+        ensure_wired_firmware_port(&links, "com3").expect("USB port COM3 stays permitted");
     }
 }

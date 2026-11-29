@@ -23,7 +23,8 @@ pub mod image;
 pub mod patch;
 pub mod profiles;
 
+pub use crate::log::kmz::crc32_ieee;
 pub use digest::{sha256, sha256_hex};
-pub use image::{FirmwareImage, GpsEpoch};
+pub use image::{FirmwareImage, GpsEpoch, PreparedPayload, TrailerKind, inspect_and_strip_crc32};
 pub use patch::{declared_size, is_complete_dump, plan, plan_for};
 pub use profiles::{PROFILE_V1_12, PROFILE_V1_13, PROFILES, identify};

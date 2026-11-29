@@ -5,7 +5,7 @@ reads as a map of the device rather than a list of verbs.
 
 ```text
 m241 device  ports | info | doctor
-m241 fw      dump  | patch | flash | probe-da | da-restart
+m241 fw      dump  | patch | flash | probe-da | brom-restart | da-restart
 m241 log     info  | download | read | project | edit | erase | geotag | kmz
 m241 nmea    repair | proxy
 ```
@@ -183,8 +183,19 @@ sends `$PMTK180*3B`, returns to 115200, and reads the range. Success is reported
 only when the read-back equals the image; `WriteReport` prints the start,
 length, packet count and verified byte count. For a vendor image the success
 output also states that the unit's 14 bytes of per-unit data were overwritten.
-A successful write leaves the unit in the BootROM, so power-cycle it before
-using it. A failed read-back keeps its error and names the power-cycle and
+A successful write runs a best-effort BootROM `0xA1` soft restart (`restarted: true`,
+`power_cycle_required: false`) so the unit boots its firmware without removing the
+battery; if that `0xA1` step fails, the flash write and read-back still succeed and
+the output instructs the operator to run `m241 fw brom-restart` or power-cycle.
+Input `.bin` files carrying a 4-byte IEEE CRC-32 trailer after their `0xF4` declared
+body length have that trailer verified and stripped before flashing (`406,616` bytes
+for V1.13, `406,308` bytes for V1.12), while `FF FF FF FF` hardware dumps are kept
+intact. Under `--allow-vendor`, the live Bluetooth MAC is saved via `$PMTK492*3D`
+and restored via `$PMTK392` after soft restart when NMEA is streaming (falling back
+to transplanting `--backup`'s `0xF8..0xFD` bytes when `--assume-brom` or `$PMTK492`
+unavailable). Bluetooth SPP ports (`/dev/rfcomm*` / `kind == bluetooth`) are refused
+before opening on all `m241 fw` device commands (`dump`, `probe-da`, `flash`,
+`brom-restart`, `da-restart`). A failed read-back keeps its error and names the power-cycle and
 `fw dump` checks, and it distinguishes three states: the write stopped part-way,
 the range was written but the read-back could not be reached, or the read-back
 ran and disagreed. None is reported as a success. The backup file is never
@@ -282,6 +293,22 @@ after the final page of a multi-page read are still unmeasured
 `fw probe-da` was how the DA-side base was settled; it remains a **read-only**
 diagnostic and does not write flash. `fw flash` now uses the settled `0`, but the
 write path itself has not run against a unit.
+
+## `m241 fw brom-restart`
+
+Soft-restarts a unit from BootROM back into normal firmware via the three-register
+BootROM `0xA1` WRITE16 sequence (`FUN_00101920`). **Writes no flash** and never
+asserts DTR/RTS.
+
+Enters the BootROM through the safe NMEA probe + `$PMTK180*3B` hand-over (or
+directly at 115200 with `--assume-brom`), runs the four-probe sync, and writes the
+three soft-restart registers. Refuses Bluetooth SPP ports before opening.
+
+The three-register `0xA1` sequence itself is ✅ confirmed on hardware; this CLI
+integration command (`m241 fw brom-restart`) is ⚠️ 未検証 on hardware and tested
+against `FakeDa` only (`docs/dev/05-verification.md` §1.6, §2).
+
+Flags: `--port <PORT|auto>` (default `auto`), `--assume-brom`, `--json`.
 
 ## `m241 fw da-restart`
 
