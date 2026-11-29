@@ -277,6 +277,13 @@
     line-height: 1.4;
   }
 
+  select.dads-field,
+  .dads-select {
+    appearance: none;
+    -webkit-appearance: none;
+    line-height: 1.35;
+  }
+
   .dads-field:disabled {
     background-color: var(--dads-surface-50);
     color: var(--dads-ink-meta);
@@ -383,6 +390,16 @@
     padding: 10px 10px;
     border-bottom: 1px solid var(--dads-border-divider);
     vertical-align: middle;
+  }
+
+  .dads-table-compact thead th {
+    padding: 7px 6px;
+    font-size: 11px;
+  }
+
+  .dads-table-compact tbody td {
+    padding: 6px 6px;
+    font-size: 11px;
   }
 
   /* DADS Disclosure */

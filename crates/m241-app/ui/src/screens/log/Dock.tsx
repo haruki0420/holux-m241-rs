@@ -1,3 +1,4 @@
+import { X } from "lucide-react";
 import { useState } from "react";
 
 import type { LogController } from "../../hooks/useLogDocument";
@@ -21,21 +22,23 @@ const DOCK_TABS: ReadonlyArray<{ id: DockTabId; label: string }> = [
  */
 export function Dock({
   log,
+  onClose,
   onNavigateGeotag,
   onNavigateFirmware,
 }: {
   log: LogController;
+  onClose: () => void;
   onNavigateGeotag: () => void;
   onNavigateFirmware: () => void;
 }) {
   const [tab, setTab] = useState<DockTabId>("summary");
 
   return (
-    <aside className="flex w-[360px] shrink-0 flex-col border-l border-[var(--dads-border-control)] bg-white">
+    <aside className="absolute inset-y-0 right-0 z-popover flex w-[336px] max-w-[calc(100vw-16px)] shrink-0 flex-col border-l border-[var(--dads-border-control)] bg-white shadow-2xl lg:static lg:z-auto lg:shadow-none xl:w-[360px]">
       <div
         role="tablist"
         aria-label="ログ詳細パネル"
-        className="flex border-b border-[var(--dads-border-divider)] bg-[var(--dads-surface-50)] px-2 pt-1"
+        className="flex items-stretch border-b border-[var(--dads-border-divider)] bg-[var(--dads-surface-50)] px-2 pt-1"
       >
         {DOCK_TABS.map((item) => {
           const active = item.id === tab;
@@ -47,7 +50,7 @@ export function Dock({
               aria-selected={active}
               onClick={() => setTab(item.id)}
               className={cn(
-                "flex-1 border-b-[3px] px-2 py-2 text-[12px] whitespace-nowrap transition-colors cursor-pointer",
+                "flex-1 border-b-[3px] px-1.5 py-2 text-[12px] whitespace-nowrap transition-colors cursor-pointer",
                 active
                   ? "border-[var(--dads-blue)] bg-white font-bold text-[var(--dads-blue)]"
                   : "border-transparent font-medium text-[var(--dads-ink-sub)] hover:text-[var(--dads-ink)]",
@@ -57,6 +60,15 @@ export function Dock({
             </button>
           );
         })}
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="詳細パネルを閉じる"
+          title="詳細パネルを閉じる"
+          className="ml-1 flex shrink-0 items-center justify-center rounded px-1.5 text-[var(--dads-ink-sub)] hover:bg-white hover:text-[var(--dads-ink)] cursor-pointer lg:hidden"
+        >
+          <X size={14} strokeWidth={2} aria-hidden="true" />
+        </button>
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto p-4">

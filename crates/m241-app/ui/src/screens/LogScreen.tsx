@@ -1,5 +1,5 @@
 import { FolderOpen, Sparkles, TriangleAlert, Usb } from "lucide-react";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { DadsBanner } from "../components/DadsBanner";
 import type { DeviceProbeController } from "../hooks/useDeviceProbe";
@@ -36,6 +36,23 @@ export function LogScreen({
   });
   const [drawerOpen, setDrawerOpen] = useState(true);
   const [dragging, setDragging] = useState(false);
+  const topOverlayRef = useRef<HTMLDivElement | null>(null);
+  const [topClearance, setTopClearance] = useState(64);
+
+  const stateKind = log.state.kind;
+  useEffect(() => {
+    const el = topOverlayRef.current;
+    if (el === null) {
+      return;
+    }
+    const update = () => {
+      setTopClearance(Math.max(64, Math.ceil(el.getBoundingClientRect().height) + 20));
+    };
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    update();
+    return () => observer.disconnect();
+  }, [stateKind, log.downloadError]);
 
   useEffect(() => {
     try {
@@ -138,7 +155,7 @@ export function LogScreen({
   }
 
   return (
-    <div className="flex min-h-0 flex-1" data-dragging={dragging ? "true" : "false"}>
+    <div className="relative flex min-h-0 flex-1" data-dragging={dragging ? "true" : "false"}>
       <div className="relative flex min-h-0 min-w-0 flex-1">
         <MapCanvas
           summary={state.summary}
@@ -150,32 +167,38 @@ export function LogScreen({
           playing={log.playing}
           tiles={tiles}
           fitTarget={log.fitTarget}
+          topClearance={topClearance}
           onOpenPopup={log.openPopup}
           onClosePopup={log.closePopup}
           onToggleFollow={log.toggleFollow}
         />
 
-        <LogToolbar
-          log={log}
-          activePort={device.activePort}
-          tiles={tiles}
-          drawerOpen={drawerOpen}
-          onToggleTiles={() => setTiles((on) => !on)}
-          onToggleDrawer={() => setDrawerOpen((open) => !open)}
-          onDownloadDevice={() => void handleDownloadDevice()}
-          onOpenFileDialog={() => void handleOpenFileDialog()}
-        />
+        <div
+          ref={topOverlayRef}
+          className="pointer-events-none absolute inset-x-3 top-3 z-popover flex flex-col items-stretch gap-2"
+        >
+          <LogToolbar
+            log={log}
+            activePort={device.activePort}
+            tiles={tiles}
+            drawerOpen={drawerOpen}
+            onToggleTiles={() => setTiles((on) => !on)}
+            onToggleDrawer={() => setDrawerOpen((open) => !open)}
+            onDownloadDevice={() => void handleDownloadDevice()}
+            onOpenFileDialog={() => void handleOpenFileDialog()}
+          />
 
-        {log.downloadError ? (
-          <div className="pointer-events-auto absolute left-3 top-16 z-popover max-w-md shadow-md">
-            <DadsBanner type="error" title="本体からの取得に失敗しました">
-              <p className="font-bold">{log.downloadError.message}</p>
-              {log.downloadError.hint ? (
-                <p className="mt-1 text-[var(--dads-ink)]">{log.downloadError.hint}</p>
-              ) : null}
-            </DadsBanner>
-          </div>
-        ) : null}
+          {log.downloadError ? (
+            <div className="pointer-events-auto max-w-md self-start shadow-md">
+              <DadsBanner type="error" title="本体からの取得に失敗しました">
+                <p className="font-bold">{log.downloadError.message}</p>
+                {log.downloadError.hint ? (
+                  <p className="mt-1 text-[var(--dads-ink)]">{log.downloadError.hint}</p>
+                ) : null}
+              </DadsBanner>
+            </div>
+          ) : null}
+        </div>
 
         <Timeline
           points={log.points}
@@ -189,6 +212,7 @@ export function LogScreen({
       {drawerOpen ? (
         <Dock
           log={log}
+          onClose={() => setDrawerOpen(false)}
           onNavigateGeotag={onNavigateGeotag}
           onNavigateFirmware={onNavigateFirmware}
         />
@@ -215,7 +239,7 @@ function LogStart({
   return (
     <div className="relative flex min-h-0 flex-1 flex-col overflow-y-auto bg-white">
       <div aria-hidden="true" className="contour absolute inset-0" />
-      <div className="relative mx-auto flex w-full max-w-4xl flex-1 flex-col justify-center gap-8 px-8 py-10 lg:flex-row lg:items-center lg:justify-between">
+      <div className="relative mx-auto my-auto flex w-full max-w-4xl flex-col gap-8 px-8 py-10 lg:flex-row lg:items-center lg:justify-between">
         <div className="w-full max-w-lg space-y-5 rounded-lg border border-[var(--dads-border-control)] bg-white p-6 shadow-md">
           <div>
             <h1 className="text-[20px] font-bold text-[var(--dads-ink)]">トラックログ</h1>

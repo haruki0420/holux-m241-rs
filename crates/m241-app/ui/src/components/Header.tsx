@@ -1,4 +1,4 @@
-import { ChevronDown, RefreshCw } from "lucide-react";
+import { ChevronDown, RefreshCw, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import type { ConnectionTone, DeviceProbeController } from "../hooks/useDeviceProbe";
@@ -59,6 +59,14 @@ export function Header({
 
   const [popoverOpen, setPopoverOpen] = useState(false);
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const prevStateKindRef = useRef(state.kind);
+
+  useEffect(() => {
+    if (prevStateKindRef.current !== "error" && state.kind === "error") {
+      setPopoverOpen(true);
+    }
+    prevStateKindRef.current = state.kind;
+  }, [state.kind]);
 
   useEffect(() => {
     if (!popoverOpen) {
@@ -85,10 +93,10 @@ export function Header({
   return (
     <header className="z-header flex h-14 shrink-0 items-center justify-between gap-3 border-b border-[var(--dads-border-control)] bg-white px-4">
       {/* Left: Brand + 3 top-level tabs */}
-      <div className="flex h-full min-w-0 items-center gap-4">
+      <div className="flex h-full min-w-0 items-center gap-3 lg:gap-4">
         <div className="flex shrink-0 items-center gap-2">
           <Mark />
-          <span className="hidden text-[15px] font-bold text-[var(--dads-ink)] sm:inline">
+          <span className="hidden text-[15px] font-bold text-[var(--dads-ink)] lg:inline">
             Holux M-241
           </span>
         </div>
@@ -96,7 +104,7 @@ export function Header({
         <nav
           role="tablist"
           aria-label="画面切替"
-          className="flex h-full items-stretch gap-1"
+          className="flex h-full shrink-0 items-stretch gap-1"
         >
           {TABS.map((tab) => {
             const active = tab.id === currentTab;
@@ -108,7 +116,7 @@ export function Header({
                 aria-selected={active}
                 onClick={() => onSelectTab(tab.id)}
                 className={cn(
-                  "flex items-center border-b-[3px] px-3.5 text-[14px] whitespace-nowrap transition-colors cursor-pointer",
+                  "flex shrink-0 items-center border-b-[3px] px-3 text-[14px] whitespace-nowrap transition-colors cursor-pointer lg:px-3.5",
                   active
                     ? "border-[var(--dads-blue)] font-bold text-[var(--dads-blue)]"
                     : "border-transparent font-medium text-[var(--dads-ink-sub)] hover:text-[var(--dads-blue)]",
@@ -135,34 +143,51 @@ export function Header({
                 void connect();
               }
             }}
-            className="dads-field mono h-8 w-44 text-[12px]"
+            className="dads-field mono min-h-[34px] w-44 px-2.5 py-1.5 text-[12px] leading-[1.35] lg:w-52 min-[1140px]:w-60 xl:w-72"
           />
         ) : (
-          <select
-            aria-label="シリアルポート選択"
-            value={selectedPort}
-            onChange={(event) => selectPort(event.target.value)}
-            disabled={portsLoading && ports.length === 0}
-            className="dads-field mono h-8 w-44 text-[12px]"
-          >
-            {ports.length === 0 ? (
-              <option value="">
-                {portsLoading ? "ポート検索中…" : "(ポート未検出)"}
-              </option>
-            ) : (
-              ports.map((port) => (
-                <option key={port.name} value={port.name}>
-                  {port.likely ? `★ ${port.name}` : port.name}
-                  {port.description ? ` (${port.description})` : ""}
+          <div className="relative flex min-w-0 items-center">
+            <select
+              aria-label="シリアルポート選択"
+              value={selectedPort}
+              title={
+                ports.find((p) => p.name === selectedPort)
+                  ? `${selectedPort}${
+                      ports.find((p) => p.name === selectedPort)?.description
+                        ? ` (${ports.find((p) => p.name === selectedPort)?.description})`
+                        : ""
+                    }`
+                  : undefined
+              }
+              onChange={(event) => selectPort(event.target.value)}
+              disabled={portsLoading && ports.length === 0}
+              className="dads-field dads-select mono min-h-[34px] w-44 cursor-pointer truncate py-1.5 pl-2.5 pr-7 text-[12px] leading-[1.35] lg:w-52 min-[1140px]:w-60 xl:w-72"
+            >
+              {ports.length === 0 ? (
+                <option value="">
+                  {portsLoading ? "ポート検索中…" : "(ポート未検出)"}
                 </option>
-              ))
-            )}
-          </select>
+              ) : (
+                ports.map((port) => (
+                  <option key={port.name} value={port.name}>
+                    {port.likely ? `★ ${port.name}` : port.name}
+                    {port.description ? ` (${port.description})` : ""}
+                  </option>
+                ))
+              )}
+            </select>
+            <ChevronDown
+              size={14}
+              strokeWidth={2}
+              aria-hidden="true"
+              className="pointer-events-none absolute right-2 text-[var(--dads-ink-sub)]"
+            />
+          </div>
         )}
 
         <button
           type="button"
-          className="dads-btn"
+          className="dads-btn shrink-0"
           data-variant="neutral"
           data-size="xs"
           onClick={toggleManualMode}
@@ -173,7 +198,7 @@ export function Header({
 
         <button
           type="button"
-          className="dads-btn"
+          className="dads-btn shrink-0"
           data-variant="outline"
           data-size="xs"
           onClick={() => void refresh()}
@@ -187,12 +212,12 @@ export function Header({
             aria-hidden="true"
             className={portsLoading ? "animate-spin" : ""}
           />
-          <span className="hidden md:inline">再スキャン</span>
+          <span className="hidden min-[1140px]:inline">再スキャン</span>
         </button>
 
         <button
           type="button"
-          className="dads-btn"
+          className="dads-btn shrink-0"
           data-variant="solid-fill"
           data-size="xs"
           onClick={() => void connect()}
@@ -202,7 +227,7 @@ export function Header({
         </button>
 
         {/* Connection status badge + details popover */}
-        <div className="relative" ref={popoverRef}>
+        <div className="relative shrink-0" ref={popoverRef}>
           <button
             type="button"
             className="dads-btn"
@@ -229,7 +254,7 @@ export function Header({
               {STATUS_LABEL[tone]}
             </span>
             {state.kind === "connected" ? (
-              <span className="mono hidden text-[11px] text-[var(--dads-ink-sub)] lg:inline">
+              <span className="mono hidden max-w-28 truncate text-[11px] text-[var(--dads-ink-sub)] min-[1140px]:inline">
                 {state.info.port}
               </span>
             ) : null}
@@ -240,17 +265,27 @@ export function Header({
             <div
               role="dialog"
               aria-label="接続端末の状態"
-              className="absolute right-0 mt-2 w-80 space-y-3 rounded-lg border-2 border-[var(--dads-ink)] bg-white p-4 text-[13px] shadow-xl z-50"
+              className="absolute right-0 mt-2 max-h-[calc(100dvh-72px)] w-80 max-w-[calc(100vw-24px)] space-y-3 overflow-y-auto rounded-lg border-2 border-[var(--dads-ink)] bg-white p-4 text-[13px] shadow-xl z-50"
             >
-              <div className="flex items-center justify-between border-b border-[var(--dads-border-divider)] pb-2">
+              <div className="flex items-center justify-between gap-2 border-b border-[var(--dads-border-divider)] pb-2">
                 <span className="text-[14px] font-bold">接続端末の状態</span>
-                <span className="inline-flex items-center gap-1.5 text-[12px] font-bold">
-                  <span
-                    aria-hidden="true"
-                    className={cn("size-2 rounded-full", STATUS_DOT[tone])}
-                  />
-                  <span>{STATUS_LABEL[tone]}</span>
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[12px] font-bold">
+                    <span
+                      aria-hidden="true"
+                      className={cn("size-2 rounded-full", STATUS_DOT[tone])}
+                    />
+                    <span>{STATUS_LABEL[tone]}</span>
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="接続状態ポップオーバーを閉じる"
+                    onClick={() => setPopoverOpen(false)}
+                    className="flex size-6 items-center justify-center rounded text-[var(--dads-ink-sub)] hover:bg-[var(--dads-surface-50)] hover:text-[var(--dads-ink)] cursor-pointer"
+                  >
+                    <X size={14} strokeWidth={2} aria-hidden="true" />
+                  </button>
+                </div>
               </div>
 
               {state.kind === "connected" ? (

@@ -34,7 +34,7 @@ export function Timeline({
     <div
       role="group"
       aria-label="再生位置"
-      className="z-map absolute inset-x-3 bottom-3 flex items-center gap-3 rounded-lg border border-[var(--dads-border-control)] bg-white/95 px-3 py-2 text-[13px] shadow-lg backdrop-blur"
+      className="z-map absolute inset-x-3 bottom-3 flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border border-[var(--dads-border-control)] bg-white/95 px-3 py-2 text-[13px] shadow-lg backdrop-blur"
     >
       <button
         type="button"
@@ -60,7 +60,7 @@ export function Timeline({
 
       <input
         type="range"
-        className="min-w-0 flex-1 cursor-pointer"
+        className="min-w-[140px] flex-1 cursor-pointer"
         min={0}
         max={Math.max(points.length - 1, 0)}
         step={1}
@@ -78,12 +78,12 @@ export function Timeline({
         }}
       />
 
-      <div className="mono shrink-0 whitespace-nowrap text-right text-[12px] font-bold text-[var(--dads-ink)]">
+      <div className="mono flex min-w-0 flex-wrap items-center justify-end gap-x-2 text-right text-[12px] font-bold text-[var(--dads-ink)]">
         <span>{current?.utc == null ? "—" : `${formatUtcDateTime(current.utc)} UTC`}</span>
-        <span className="ml-2 text-[var(--dads-ink-sub)]">
+        <span className="text-[var(--dads-ink-sub)]">
           {formatSpeed(current?.speedKmh ?? null)} · {formatHeight(current?.heightM ?? null)}
         </span>
-        <span className="ml-2 text-[var(--dads-ink-meta)]">
+        <span className="text-[var(--dads-ink-meta)]">
           ({points.length === 0 ? "0 点" : `${position + 1}/${points.length}`})
         </span>
       </div>

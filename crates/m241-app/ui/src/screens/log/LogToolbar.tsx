@@ -81,9 +81,9 @@ export function LogToolbar({
   };
 
   return (
-    <div className="pointer-events-none absolute inset-x-3 top-3 z-popover flex flex-wrap items-center justify-between gap-2">
+    <div className="pointer-events-none flex flex-wrap items-start justify-between gap-2">
       {/* Left action cluster */}
-      <div className="pointer-events-auto flex flex-wrap items-center gap-1.5 rounded-lg border border-[var(--dads-border-control)] bg-white/95 p-1.5 shadow-md backdrop-blur">
+      <div className="pointer-events-auto flex flex-wrap items-center gap-1 rounded-lg border border-[var(--dads-border-control)] bg-white/95 p-1 shadow-md backdrop-blur">
         <button
           type="button"
           className="dads-btn"
@@ -142,7 +142,7 @@ export function LogToolbar({
               <div
                 role="dialog"
                 aria-label="エクスポート形式の選択"
-                className="absolute left-0 mt-2 w-72 space-y-3 rounded-lg border-2 border-[var(--dads-ink)] bg-white p-3.5 text-[13px] shadow-xl z-50"
+                className="absolute left-0 mt-2 max-h-[calc(100dvh-160px)] w-72 max-w-[calc(100vw-2rem)] space-y-3 overflow-y-auto rounded-lg border-2 border-[var(--dads-ink)] bg-white p-3.5 text-[13px] shadow-xl z-50"
               >
                 <div className="font-bold text-[14px]">エクスポート形式を選択</div>
                 <div className="max-h-56 space-y-1.5 overflow-y-auto pr-1">
@@ -209,7 +209,7 @@ export function LogToolbar({
 
       {/* Right summary chip & drawer toggle */}
       {summary ? (
-        <div className="pointer-events-auto flex items-center gap-1.5 rounded-lg border border-[var(--dads-border-control)] bg-white/95 p-1.5 shadow-md backdrop-blur">
+        <div className="pointer-events-auto flex shrink-0 items-center gap-1 rounded-lg border border-[var(--dads-border-control)] bg-white/95 p-1 shadow-md backdrop-blur">
           <div className="hidden items-center gap-2 px-2 text-[12px] xl:flex">
             <span className="max-w-44 truncate font-bold text-[var(--dads-ink)]" title={summary.name}>
               {summary.name}
