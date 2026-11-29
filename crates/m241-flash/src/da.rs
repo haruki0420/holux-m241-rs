@@ -228,7 +228,8 @@ use m241_core::Result;
 use m241_core::error::Error;
 use m241_core::firmware::digest::{matches, sha256_hex};
 use m241_core::firmware::image::{
-    EFFECTIVE_EPOCH_OFFSET, FAMILY, FAMILY_OFFSET, FAMILY_SIZE, FirmwareImage,
+    EFFECTIVE_EPOCH_OFFSET, ERASED_TRAILER, FAMILY, FAMILY_OFFSET, FAMILY_SIZE, FirmwareImage,
+    TrailerKind, inspect_and_strip_crc32,
 };
 use m241_core::firmware::profiles::{PROFILE_V1_12, PROFILE_V1_13, patched_marker};
 use m241_core::protocol::brom::{
@@ -236,6 +237,7 @@ use m241_core::protocol::brom::{
     OPCODE_WRITE16,
 };
 use m241_core::protocol::frame::swap_pairs;
+use m241_core::protocol::pmtk::BT_MAC_LEN;
 use m241_core::protocol::port::Transport;
 use m241_core::types::FirmwareProfile;
 
@@ -281,6 +283,38 @@ pub const OPCODE_WRITE: u8 = 0xD5;
 /// tail `0x00101920`–`0x00101944`. It takes no argument and sends **no reply**;
 /// a client that waits for one hangs (§4.5, §8 item 4).
 pub const OPCODE_RESTART: u8 = 0xD9;
+
+/// BootROM `0xA1` soft-restart register sequence (`DA_v3.8.4.bin` `FUN_00101920`,
+/// `0x00101920`–`0x00101944`; `docs/reference/01-da-protocol.md` §4.5).
+///
+/// Measured on hardware (`docs/dev/05-verification.md` §1.6): writing these three
+/// 16-bit registers in order via BootROM `0xA1` restarts a unit sitting in BootROM
+/// back into its firmware without removing the battery.
+pub const BROM_RESET_CONTROL_REG: u32 = 0x0030_4028;
+pub const BROM_RESET_CONTROL_VAL: u16 = 0xBFFF;
+pub const BROM_RESET_KEY1_REG: u32 = 0x8021_0050;
+pub const BROM_RESET_KEY1_VAL: u16 = 0x1234;
+pub const BROM_RESET_KEY2_REG: u32 = 0x8021_0054;
+pub const BROM_RESET_KEY2_VAL: u16 = 0x5678;
+
+/// Soft-restart a chip sitting in BootROM back into its firmware via `0xA1` WRITE16.
+///
+/// Executes the exact 3-register sequence from `DA_v3.8.4.bin` `FUN_00101920`.
+/// Never touches DTR/RTS and writes no flash.
+///
+/// # Errors
+///
+/// [`Error::Framing`] / [`Error::Timeout`] / [`Error::Io`] if any of the three
+/// `0xA1` register writes fails its echo check or transport I/O.
+pub fn brom_restart<T: Transport>(rom: &mut MtkBootRom<T>) -> Result<()> {
+    rom.write16(
+        BROM_RESET_CONTROL_REG,
+        &BROM_RESET_CONTROL_VAL.to_le_bytes(),
+    )?;
+    rom.write16(BROM_RESET_KEY1_REG, &BROM_RESET_KEY1_VAL.to_le_bytes())?;
+    rom.write16(BROM_RESET_KEY2_REG, &BROM_RESET_KEY2_VAL.to_le_bytes())?;
+    Ok(())
+}
 
 /// `ACK`: the DA accepted the command.
 ///
@@ -912,8 +946,7 @@ impl<'a, T: Transport> DaLoader<'a, T> {
     /// (`docs/reference/01-da-protocol.md` §4.4).
     fn write_image(&mut self, image: &[u8]) -> Result<()> {
         let wire = swap_pairs(image);
-        let mut sent = 0usize;
-        let mut echo: Vec<u8> = Vec::new();
+        let mut pending_tail: Option<u8> = None;
         for (index, chunk) in wire.chunks(DA_LOAD_CHUNK).enumerate() {
             let offset = index.saturating_mul(DA_LOAD_CHUNK);
             let address = DA_LOAD_ADDRESS
@@ -924,23 +957,27 @@ impl<'a, T: Transport> DaLoader<'a, T> {
             block.extend_from_slice(chunk);
             self.transport.write_all(&block)?;
             self.transport.flush()?;
-            sent = sent.saturating_add(block.len());
 
             // A frame is echoed as it arrives, but the echo of the newest byte
             // has not arrived while nothing follows it (`AGENTS.md` §4.2): after
             // N bytes there are N−1. Requiring N would hang on the last chunk;
-            // not comparing at all would accept a garbled frame.
-            let available = sent.saturating_sub(1);
-            if available > echo.len() {
-                let want = available - echo.len();
-                let mut more = vec![0u8; want];
-                self.read_exact(&mut more, &format!("0xA1 echo at 0x{address:08X}"))?;
-                echo.extend_from_slice(&more);
+            // not comparing at all would accept a garbled frame. On subsequent
+            // chunks, the first byte read is the previous chunk's trailing echo
+            // byte, so verify it together with `block[..len - 1]`.
+            let mut expected = Vec::with_capacity(block.len());
+            if let Some(tail) = pending_tail {
+                expected.push(tail);
             }
-            let expected = block
-                .get(..block.len().saturating_sub(1))
-                .unwrap_or_default();
-            if !echo.ends_with(expected) {
+            expected.extend_from_slice(
+                block
+                    .get(..block.len().saturating_sub(1))
+                    .unwrap_or_default(),
+            );
+            pending_tail = block.last().copied();
+
+            let mut echo = vec![0u8; expected.len()];
+            self.read_exact(&mut echo, &format!("0xA1 echo at 0x{address:08X}"))?;
+            if echo != expected {
                 return Err(Error::Framing {
                     what: format!(
                         "the BootROM echo does not repeat the 0xA1 frame for 0x{address:08X}; \
@@ -1401,6 +1438,10 @@ pub struct WriteReport {
     /// [`ReadBackPolicy::AllowPerUnitRestore`]. Always `0` under
     /// [`ReadBackPolicy::Strict`].
     pub restored_per_unit_bytes: usize,
+    /// Whether the post-read-back BootROM `0xA1` soft restart into firmware succeeded.
+    /// When `false`, the flash write and read-back still succeeded, but the unit remains
+    /// in BootROM and needs a manual `brom-restart` or battery cycle.
+    pub restarted: bool,
 }
 
 /// Read `length` bytes through the BootROM in frames no larger than [`DUMP_CHUNK`].
@@ -1500,6 +1541,30 @@ impl PendingWrite {
         prepare: impl FnOnce(T) -> Result<T>,
         policy: ReadBackPolicy,
     ) -> Result<WriteReport> {
+        let (report, _transport) = self
+            .verify_written_with_policy_returning_transport(da, image, da_start, prepare, policy)?;
+        Ok(report)
+    }
+
+    /// Variant of [`Self::verify_written_with_policy`] that also returns the underlying
+    /// transport after attempting the best-effort BootROM `0xA1` soft restart.
+    ///
+    /// Callers that need to continue talking to the restarted firmware over the same
+    /// serial port (e.g. restoring Bluetooth MAC via `$PMTK392` when `report.restarted`
+    /// is `true`) use this to avoid closing and re-opening the transport.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::verify_written_with_policy`]. A failure of the trailing `0xA1` soft
+    /// restart does **not** fail the verified write: it sets `WriteReport::restarted = false`.
+    pub fn verify_written_with_policy_returning_transport<T: Transport>(
+        self,
+        da: DownloadAgent<T>,
+        image: &[u8],
+        da_start: u32,
+        prepare: impl FnOnce(T) -> Result<T>,
+        policy: ReadBackPolicy,
+    ) -> Result<(WriteReport, T)> {
         let unfinished = PartialWrite {
             progress: self.progress,
             start: self.start,
@@ -1566,13 +1631,22 @@ impl PendingWrite {
         // asserts the invariant, which holds in every build, rather than letting
         // the doc claim an equality nothing checks.
         debug_assert_eq!(read.len(), self.length);
-        Ok(WriteReport {
-            start: self.start,
-            length: self.length,
-            packets: self.packets,
-            verified: read.len(),
-            restored_per_unit_bytes,
-        })
+        // Best-effort BootROM 0xA1 soft restart after verified read-back. If the
+        // soft restart itself fails (e.g. cable disturbance after verification),
+        // the flash write and verification have already succeeded, so keep `Ok`
+        // and surface `restarted: false` for fallback instructions.
+        let brom_restarted = brom_restart(&mut rom).is_ok();
+        Ok((
+            WriteReport {
+                start: self.start,
+                length: self.length,
+                packets: self.packets,
+                verified: read.len(),
+                restored_per_unit_bytes,
+                restarted: brom_restarted,
+            },
+            rom.into_transport(),
+        ))
     }
 }
 
@@ -2030,6 +2104,32 @@ impl<T: Transport> DownloadAgent<T> {
                 reason: String::from(
                     "DownloadAgent::write_vendor was given a confirmation token that was never \
                      granted",
+                ),
+            });
+        }
+        check_layout()?;
+        check_valid_backup(backup)?;
+        self.write_range_accepted_with_progress(FLASH_WRITE_START, vendor.image(), on_progress)
+    }
+
+    /// `0xD3` + `0xD5` for an official vendor image whose Bluetooth MAC (`0xF8..0xFD`)
+    /// was transplanted from `backup` after official SHA-256 verification (fallback route).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::write_vendor_with_progress`].
+    pub fn write_vendor_with_mac_transplant_with_progress(
+        &mut self,
+        confirmation: Confirmation,
+        backup: &[u8],
+        vendor: &TransplantedVendorImage,
+        on_progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<PendingWrite> {
+        if !confirmation.is_given() {
+            return Err(Error::Safety {
+                reason: String::from(
+                    "DownloadAgent::write_vendor_with_mac_transplant was given a confirmation \
+                     token that was never granted",
                 ),
             });
         }
@@ -2706,7 +2806,18 @@ pub const VENDOR_V1_12_SHA256: &str =
 /// warning quotes the 14; the token and writer do not derive a range from it.
 pub const VENDOR_PER_UNIT_DATA_BYTES: usize = 14;
 
-/// An official vendor image that passed the fixed-SHA gate.
+/// Offset of the 6-byte Bluetooth MAC address inside the M-241 firmware image (`0xF8..0xFE`).
+pub const BT_MAC_OFFSET: usize = 0xF8;
+
+/// Read the 6-byte Bluetooth MAC at `0xF8..0xFE` from a firmware image or backup.
+#[must_use]
+pub fn read_bt_mac_from_image(image: &[u8]) -> Option<[u8; BT_MAC_LEN]> {
+    image
+        .get(BT_MAC_OFFSET..BT_MAC_OFFSET + BT_MAC_LEN)
+        .and_then(|slice| <[u8; BT_MAC_LEN]>::try_from(slice).ok())
+}
+
+/// An official vendor image that passed the fixed-SHA gate and CRC-32 trailer stripping.
 ///
 /// The fields are private and there is no public constructor: [`accept_vendor_image`]
 /// is the only way to obtain one. That makes "write this vendor image" a
@@ -2715,6 +2826,7 @@ pub const VENDOR_PER_UNIT_DATA_BYTES: usize = 14;
 pub struct VendorImage<'a> {
     profile: &'static FirmwareProfile,
     image: &'a [u8],
+    trailer: TrailerKind,
 }
 
 impl<'a> VendorImage<'a> {
@@ -2724,10 +2836,85 @@ impl<'a> VendorImage<'a> {
         self.profile
     }
 
-    /// The vendor image bytes.
+    /// The vendor firmware payload bytes to flash (with any verified CRC-32 trailer stripped).
     #[must_use]
     pub fn image(self) -> &'a [u8] {
         self.image
+    }
+
+    /// How the trailing 4 bytes of the input package were classified.
+    #[must_use]
+    pub fn trailer(self) -> TrailerKind {
+        self.trailer
+    }
+
+    /// Transplant the 6-byte Bluetooth MAC (`0xF8..0xFD`) from `backup` into this
+    /// SHA-256-verified vendor payload (fallback protection route when `$PMTK492` is
+    /// unavailable or `--assume-brom` is set).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Safety`] when `backup` is not a structurally valid M-241 dump or lacks
+    /// `0xF8..0xFE`.
+    pub fn transplant_mac_from_backup(self, backup: &[u8]) -> Result<TransplantedVendorImage> {
+        check_valid_backup(backup)?;
+        let mac = read_bt_mac_from_image(backup).ok_or_else(|| Error::Safety {
+            reason: String::from("backup does not contain 0xF8..0xFE Bluetooth MAC"),
+        })?;
+        let mut out = self.image.to_vec();
+        let Some(slot) = out.get_mut(BT_MAC_OFFSET..BT_MAC_OFFSET + BT_MAC_LEN) else {
+            return Err(Error::Safety {
+                reason: String::from("vendor image is too short to hold 0xF8..0xFE Bluetooth MAC"),
+            });
+        };
+        slot.copy_from_slice(&mac);
+        Ok(TransplantedVendorImage {
+            profile: self.profile,
+            image: out,
+            mac,
+        })
+    }
+}
+
+/// Official vendor payload with the user's `--backup` Bluetooth MAC (`0xF8..0xFD`)
+/// transplanted after pinned SHA-256 verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransplantedVendorImage {
+    profile: &'static FirmwareProfile,
+    image: Vec<u8>,
+    mac: [u8; BT_MAC_LEN],
+}
+
+impl TransplantedVendorImage {
+    /// The profile the vendor image belongs to (`V1.13` or `V1.12`).
+    #[must_use]
+    pub fn profile(&self) -> &'static FirmwareProfile {
+        self.profile
+    }
+
+    /// The MAC-transplanted vendor payload bytes to program and read back.
+    #[must_use]
+    pub fn image(&self) -> &[u8] {
+        &self.image
+    }
+
+    /// The 6-byte Bluetooth MAC transplanted from `--backup`.
+    #[must_use]
+    pub fn mac(&self) -> [u8; BT_MAC_LEN] {
+        self.mac
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn vendor_for_test<'a>(
+    profile: &'static FirmwareProfile,
+    image: &'a [u8],
+    trailer: TrailerKind,
+) -> VendorImage<'a> {
+    VendorImage {
+        profile,
+        image,
+        trailer,
     }
 }
 
@@ -2794,32 +2981,51 @@ pub fn accept_vendor_image<'a>(
             ),
         });
     }
-    Ok(VendorImage { profile, image })
+    let prepared = inspect_and_strip_crc32(image)?;
+    Ok(VendorImage {
+        profile,
+        image: prepared.payload,
+        trailer: prepared.trailer,
+    })
 }
 
 /// A physically valid image that passed [`accept_unverified_image`].
 ///
 /// The fields are private and [`accept_unverified_image`] is the only public
-/// constructor, guaranteeing [`check_physical_image`] ran before the image can
-/// be handed to [`DownloadAgent::write_unverified`].
+/// constructor, guaranteeing [`check_physical_image`] and trailing CRC-32
+/// verification ran before the image can be handed to [`DownloadAgent::write_unverified`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnverifiedImage<'a> {
     image: &'a [u8],
+    raw_len: usize,
+    trailer: TrailerKind,
     sha256: String,
     has_arm_vector: bool,
 }
 
 impl<'a> UnverifiedImage<'a> {
-    /// The underlying image bytes.
+    /// The underlying payload bytes to flash (with any verified CRC-32 trailer stripped).
     #[must_use]
     pub fn image(&self) -> &'a [u8] {
         self.image
     }
 
-    /// Length in bytes.
+    /// Length of the stripped payload in bytes.
     #[must_use]
     pub fn len(&self) -> usize {
         self.image.len()
+    }
+
+    /// Original input byte length before trailer stripping.
+    #[must_use]
+    pub fn raw_len(&self) -> usize {
+        self.raw_len
+    }
+
+    /// How the input's trailing 4 bytes were classified.
+    #[must_use]
+    pub fn trailer(&self) -> TrailerKind {
+        self.trailer
     }
 
     /// Always `false`: [`accept_unverified_image`] refuses empty images.
@@ -2828,7 +3034,7 @@ impl<'a> UnverifiedImage<'a> {
         self.image.is_empty()
     }
 
-    /// Full lowercase SHA-256 hex digest of the image.
+    /// Full lowercase SHA-256 hex digest of the payload.
     #[must_use]
     pub fn sha256(&self) -> &str {
         &self.sha256
@@ -2841,18 +3047,23 @@ impl<'a> UnverifiedImage<'a> {
     }
 }
 
-/// Validate physical flash constraints and build an [`UnverifiedImage`] token.
+/// Validate physical flash constraints and any trailing CRC-32, and build an
+/// [`UnverifiedImage`] token.
 ///
 /// # Errors
 ///
 /// [`Error::Safety`] when [`check_physical_image`] rejects the image (empty,
-/// larger than 512 KiB, or odd byte length).
+/// larger than 512 KiB, or odd byte length) or when a trailing CRC-32 fails verification.
 pub fn accept_unverified_image<'a>(image: &'a [u8]) -> Result<UnverifiedImage<'a>> {
     check_physical_image(image)?;
+    let prepared = inspect_and_strip_crc32(image)?;
+    check_physical_image(prepared.payload)?;
     Ok(UnverifiedImage {
-        image,
-        sha256: sha256_hex(image),
-        has_arm_vector: image.starts_with(&VECTOR),
+        image: prepared.payload,
+        raw_len: image.len(),
+        trailer: prepared.trailer,
+        sha256: sha256_hex(prepared.payload),
+        has_arm_vector: prepared.payload.starts_with(&VECTOR),
     })
 }
 
@@ -2899,15 +3110,29 @@ pub fn classify_image(backup: Option<&[u8]>, image: &[u8]) -> ImageClassificatio
             reason: err.to_string(),
         };
     }
+    let prepared = match inspect_and_strip_crc32(image) {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            return ImageClassification::Blocked {
+                reason: err.to_string(),
+            };
+        }
+    };
+    if let Err(err) = check_physical_image(prepared.payload) {
+        return ImageClassification::Blocked {
+            reason: err.to_string(),
+        };
+    }
     if let Some(backup) = backup {
         for profile in [&PROFILE_V1_13, &PROFILE_V1_12] {
-            if image.len() == profile.size
-                && backup.len() == profile.size
-                && check_image(profile, backup, image).is_ok()
+            if (prepared.payload.len() == profile.size
+                || prepared.payload.len() == profile.body_size())
+                && (backup.len() == profile.size || backup.len() == profile.body_size())
+                && check_image(profile, backup, prepared.payload).is_ok()
             {
                 let differing_bytes = backup
                     .iter()
-                    .zip(image.iter())
+                    .zip(prepared.payload.iter())
                     .filter(|(saved, wanted)| saved != wanted)
                     .count();
                 return ImageClassification::VerifiedBackupOrPatch {
@@ -2923,33 +3148,35 @@ pub fn classify_image(backup: Option<&[u8]>, image: &[u8]) -> ImageClassificatio
         }
     }
     ImageClassification::Unverified {
-        size: image.len(),
-        sha256: sha256_hex(image),
-        has_arm_vector: image.starts_with(&VECTOR),
+        size: prepared.payload.len(),
+        sha256: sha256_hex(prepared.payload),
+        has_arm_vector: prepared.payload.starts_with(&VECTOR),
     }
 }
 
 /// Choose the known profile for the strict backup-diff path.
 fn strict_profile_for(backup: &[u8], image: &[u8]) -> Result<&'static FirmwareProfile> {
     for profile in [&PROFILE_V1_13, &PROFILE_V1_12] {
-        if image.len() == profile.size {
+        if image.len() == profile.size || image.len() == profile.body_size() {
             return Ok(profile);
         }
     }
     for profile in [&PROFILE_V1_13, &PROFILE_V1_12] {
-        if backup.len() == profile.size {
+        if backup.len() == profile.size || backup.len() == profile.body_size() {
             return Ok(profile);
         }
     }
     Err(Error::Safety {
         reason: format!(
             "the image is {} bytes and the backup is {} bytes; the strict backup-diff path \
-             accepts only V1.13 ({} bytes) or V1.12 ({} bytes) images (pass --allow-unverified for \
-             custom sizes)",
+             accepts only V1.13 ({} or {} bytes) or V1.12 ({} or {} bytes) images (pass \
+             --allow-unverified for custom sizes)",
             image.len(),
             backup.len(),
             PROFILE_V1_13.size,
-            PROFILE_V1_12.size
+            PROFILE_V1_13.body_size(),
+            PROFILE_V1_12.size,
+            PROFILE_V1_12.body_size()
         ),
     })
 }
@@ -2959,14 +3186,16 @@ fn check_valid_backup(backup: &[u8]) -> Result<&'static FirmwareProfile> {
     check_physical_image(backup)?;
     let backup_profile = [&PROFILE_V1_13, &PROFILE_V1_12]
         .into_iter()
-        .find(|profile| profile.size == backup.len())
+        .find(|profile| profile.size == backup.len() || profile.body_size() == backup.len())
         .ok_or_else(|| Error::Safety {
             reason: format!(
-                "the backup is {} bytes; expected a valid M-241 dump ({} bytes for V1.13 or {} \
-                 bytes for V1.12)",
+                "the backup is {} bytes; expected a valid M-241 dump ({} or {} bytes for V1.13, \
+                 {} or {} bytes for V1.12)",
                 backup.len(),
                 PROFILE_V1_13.size,
-                PROFILE_V1_12.size
+                PROFILE_V1_13.body_size(),
+                PROFILE_V1_12.size,
+                PROFILE_V1_12.body_size()
             ),
         })?;
     check_image(backup_profile, backup, backup)?;
@@ -3048,7 +3277,7 @@ pub fn check_image<'a>(
         ),
     })?;
     for (label, bytes) in [("backup", backup), ("image", image)] {
-        if bytes.len() != profile.size {
+        if bytes.len() != profile.size && bytes.len() != profile.body_size() {
             return Err(Error::Safety {
                 reason: format!(
                     "the {label} is {} bytes; profile {} is {} bytes",
@@ -3081,14 +3310,48 @@ pub fn check_image<'a>(
         });
     }
 
-    if !all_within(backup, image, offsets) {
-        let offset = backup
+    let body_len = profile.body_size();
+    if backup.len() == profile.size
+        && image.len() == body_len
+        && backup.get(body_len..) != Some(ERASED_TRAILER.as_slice())
+    {
+        return Err(Error::Safety {
+            reason: format!(
+                "the backup differs from a stripped {} image in its trailing bytes at 0x{body_len:X}, \
+                 which is outside the {} patch offsets {offsets:X?}",
+                profile.name, profile.name
+            ),
+        });
+    }
+    if backup.len() == body_len
+        && image.len() == profile.size
+        && image.get(body_len..) != Some(ERASED_TRAILER.as_slice())
+    {
+        return Err(Error::Safety {
+            reason: format!(
+                "the image carries non-FF trailing bytes at 0x{body_len:X}, which is outside the {} \
+                 patch offsets {offsets:X?}",
+                profile.name
+            ),
+        });
+    }
+
+    let compare_len = backup.len().min(image.len());
+    let (Some(backup_cmp), Some(image_cmp)) = (backup.get(..compare_len), image.get(..compare_len))
+    else {
+        return Err(Error::Safety {
+            reason: String::from("image length check failed"),
+        });
+    };
+
+    if !all_within(backup_cmp, image_cmp, offsets) {
+        let offset = backup_cmp
             .iter()
-            .zip(image.iter())
+            .zip(image_cmp.iter())
             .position(|(saved, wanted)| saved != wanted)
             .unwrap_or(0);
-        let saved = backup.get(offset).copied().unwrap_or(0);
-        let wanted = image.get(offset).copied().unwrap_or(0);
+        let saved = backup_cmp.get(offset).copied().unwrap_or(0);
+        let wanted = image_cmp.get(offset).copied().unwrap_or(0);
         return Err(Error::Safety {
             reason: format!(
                 "the image differs from the backup at 0x{offset:X} (0x{saved:02X} -> \
@@ -3193,6 +3456,41 @@ pub struct UnverifiedWritePlan {
     pub differing_offsets: Vec<usize>,
 }
 
+/// Compute differing byte count and initial differing offsets between `backup` and `image`.
+///
+/// Treats a `backup` with a 4-byte erased flash trailer (`FF FF FF FF`) immediately past
+/// `image.len()` as equivalent in length so CRC-32-stripped payloads report an exact diff count.
+fn plan_diff(backup: &[u8], image: &[u8]) -> (Option<usize>, Vec<usize>) {
+    let compatible_erased_tail = backup.len() == image.len().saturating_add(ERASED_TRAILER.len())
+        && backup.get(image.len()..) == Some(ERASED_TRAILER.as_slice());
+    let comparable = backup.len() == image.len() || compatible_erased_tail;
+    let Some(backup_cmp) = comparable.then(|| backup.get(..image.len())).flatten() else {
+        let offsets: Vec<usize> = backup
+            .iter()
+            .zip(image.iter())
+            .enumerate()
+            .filter(|(_offset, (saved, wanted))| saved != wanted)
+            .map(|(offset, _)| offset)
+            .take(PLAN_DIFF_LIMIT)
+            .collect();
+        return (None, offsets);
+    };
+    let offsets: Vec<usize> = backup_cmp
+        .iter()
+        .zip(image.iter())
+        .enumerate()
+        .filter(|(_offset, (saved, wanted))| saved != wanted)
+        .map(|(offset, _)| offset)
+        .take(PLAN_DIFF_LIMIT)
+        .collect();
+    let count = backup_cmp
+        .iter()
+        .zip(image.iter())
+        .filter(|(saved, wanted)| saved != wanted)
+        .count();
+    (Some(count), offsets)
+}
+
 /// Build a dry-run write plan for an image that passed [`accept_unverified_image`].
 #[must_use]
 pub fn write_plan_unverified(
@@ -3201,24 +3499,7 @@ pub fn write_plan_unverified(
 ) -> UnverifiedWritePlan {
     let image = unverified.image();
     let (differing_bytes, differing_offsets) = match backup {
-        Some(backup) => {
-            let offsets: Vec<usize> = backup
-                .iter()
-                .zip(image.iter())
-                .enumerate()
-                .filter(|(_offset, (saved, wanted))| saved != wanted)
-                .map(|(offset, _)| offset)
-                .take(PLAN_DIFF_LIMIT)
-                .collect();
-            let count = (backup.len() == image.len()).then(|| {
-                backup
-                    .iter()
-                    .zip(image.iter())
-                    .filter(|(saved, wanted)| saved != wanted)
-                    .count()
-            });
-            (count, offsets)
-        }
+        Some(backup) => plan_diff(backup, image),
         None => (None, Vec::new()),
     };
     let write_length = image.len();
@@ -3244,22 +3525,8 @@ fn build_write_plan(
     let device_type = FirmwareImage::new(image)
         .map(|parsed| parsed.device_type())
         .unwrap_or_default();
-    let differing_offsets: Vec<usize> = backup
-        .iter()
-        .zip(image.iter())
-        .enumerate()
-        .filter(|(_offset, (saved, wanted))| saved != wanted)
-        .map(|(offset, _)| offset)
-        .take(PLAN_DIFF_LIMIT)
-        .collect();
-    let differing_bytes = (backup.len() == image.len()).then(|| {
-        backup
-            .iter()
-            .zip(image.iter())
-            .filter(|(saved, wanted)| saved != wanted)
-            .count()
-    });
-    let write_length = profile_write_length(profile);
+    let (differing_bytes, differing_offsets) = plan_diff(backup, image);
+    let write_length = image.len();
     WritePlan {
         profile,
         size: image.len(),
@@ -4920,7 +5187,7 @@ mod tests {
         if let Some(vendor) = vendor_image() {
             let token =
                 accept_vendor_image(&PROFILE_V1_13, &vendor).expect("the pinned vendor image");
-            assert_eq!(token.image(), vendor.as_slice());
+            assert_eq!(token.image(), &vendor[..PROFILE_V1_13.body_size()]);
             assert_eq!(token.profile().name, PROFILE_V1_13.name);
         }
     }
@@ -4959,6 +5226,7 @@ mod tests {
         let token = VendorImage {
             profile: &PROFILE_V1_12,
             image: &v112_vendor,
+            trailer: TrailerKind::NoTrailerDeclaration,
         };
         let plan = write_plan_vendor(&PROFILE_V1_12, &backup, token)
             .expect("V1.12 vendor plan with V1.13 backup succeeds");
@@ -5171,16 +5439,15 @@ mod tests {
 
     #[test]
     fn a_vendor_plan_is_distinct_from_the_backup_patch_plan() {
-        let Some(vendor) = vendor_image() else {
-            return;
-        };
-        let backup = stock_image();
-        let token = accept_vendor_image(&PROFILE_V1_13, &vendor).expect("the pinned image");
-        let plan = write_plan_vendor(&PROFILE_V1_13, &backup, token).expect("a vendor plan");
-        assert!(plan.vendor, "the plan must carry the vendor marker");
-        assert_eq!(plan.profile.name, PROFILE_V1_13.name);
-        assert_eq!(plan.size, FLASH_WRITE_LENGTH);
-        assert!(plan.differing_bytes.is_some_and(|count| count > 0));
+        if let Some(vendor) = vendor_image() {
+            let backup = stock_image();
+            let token = accept_vendor_image(&PROFILE_V1_13, &vendor).expect("the pinned image");
+            let plan = write_plan_vendor(&PROFILE_V1_13, &backup, token).expect("a vendor plan");
+            assert!(plan.vendor, "the plan must carry the vendor marker");
+            assert_eq!(plan.profile.name, PROFILE_V1_13.name);
+            assert_eq!(plan.size, PROFILE_V1_13.body_size());
+            assert_eq!(plan.write_length, PROFILE_V1_13.body_size());
+        }
     }
 
     #[test]
@@ -5205,6 +5472,233 @@ mod tests {
             .expect_err("not HOLUX_M-241");
         assert!(matches!(err, Error::Safety { .. }), "got {err}");
         assert!(format!("{err}").contains("HOLUX_M-241"), "got {err}");
+    }
+
+    #[test]
+    fn brom_restart_writes_three_reset_registers_and_verify_written_sets_restarted() {
+        let backup = stock_image();
+        let image = patched_image();
+        let mut device = FakeDa::with_firmware(&backup);
+        assert_eq!(
+            enter_download_agent(&mut device).first().copied(),
+            Some(0xC0)
+        );
+        let mut da = DownloadAgent::new(device);
+        let pending = da
+            .write(Confirmation::granted(), &backup, &image)
+            .expect("write succeeds");
+        let (report, transport) = pending
+            .verify_written_with_policy_returning_transport(
+                da,
+                &image,
+                FLASH_WRITE_START,
+                reenter,
+                ReadBackPolicy::Strict,
+            )
+            .expect("verify succeeds");
+        assert!(report.restarted, "0xA1 soft restart must succeed");
+        assert_eq!(transport.mode(), crate::simulator::Mode::Firmware);
+        assert_eq!(transport.brom_restart_requests(), 1);
+        assert_eq!(
+            transport.brom_register_writes(),
+            &[
+                (BROM_RESET_CONTROL_REG, BROM_RESET_CONTROL_VAL),
+                (BROM_RESET_KEY1_REG, BROM_RESET_KEY1_VAL),
+                (BROM_RESET_KEY2_REG, BROM_RESET_KEY2_VAL),
+            ]
+        );
+    }
+
+    #[test]
+    fn verify_written_still_succeeds_with_restarted_false_when_brom_restart_fails() {
+        let backup = stock_image();
+        let image = patched_image();
+        let mut device = FakeDa::with_firmware(&backup).failing_brom_restart();
+        assert_eq!(
+            enter_download_agent(&mut device).first().copied(),
+            Some(0xC0)
+        );
+        let mut da = DownloadAgent::new(device);
+        let pending = da
+            .write(Confirmation::granted(), &backup, &image)
+            .expect("write succeeds");
+        let (report, transport) = pending
+            .verify_written_with_policy_returning_transport(
+                da,
+                &image,
+                FLASH_WRITE_START,
+                reenter,
+                ReadBackPolicy::Strict,
+            )
+            .expect("verify succeeds even if trailing 0xA1 restart fails");
+        assert!(!report.restarted);
+        assert_eq!(report.verified, image.len());
+        assert_eq!(transport.mode(), crate::simulator::Mode::BootRom);
+    }
+
+    #[test]
+    fn crc32_stripping_writes_body_only_and_leaves_flash_tail_erased() {
+        use m241_core::firmware::crc32_ieee;
+        use m241_core::firmware::image::FW_SIZE_OFFSET;
+
+        let mut backup = stock_image();
+        let body_len = PROFILE_V1_13.body_size();
+        backup[FW_SIZE_OFFSET..FW_SIZE_OFFSET + 4]
+            .copy_from_slice(&(body_len as u32).to_le_bytes());
+
+        // Custom / patched image with 0xF4 = body_len and valid CRC-32 trailer.
+        let mut raw_custom = backup[..body_len].to_vec();
+        raw_custom[0x1000] = 0x77;
+        let crc = crc32_ieee(&raw_custom);
+        raw_custom.extend_from_slice(&crc.to_le_bytes());
+
+        let token = accept_unverified_image(&raw_custom).expect("valid CRC-32");
+        assert_eq!(token.len(), body_len);
+
+        // Corrupt CRC-32 must be refused before any write.
+        let mut corrupt = raw_custom.clone();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0x80;
+        assert!(matches!(
+            accept_unverified_image(&corrupt),
+            Err(Error::Safety { .. })
+        ));
+        assert!(matches!(
+            classify_image(Some(&backup), &corrupt),
+            ImageClassification::Blocked { .. }
+        ));
+
+        let mut device = FakeDa::with_firmware(&backup);
+        assert_eq!(
+            enter_download_agent(&mut device).first().copied(),
+            Some(0xC0)
+        );
+        let mut da = DownloadAgent::new(device);
+        let pending = da
+            .write_unverified(Confirmation::granted(), &token)
+            .expect("stripped body writes");
+        assert_eq!(pending.length, body_len);
+        assert_eq!(
+            da.transport_mut().recorded_range(),
+            (0, (body_len as u32) - 1)
+        );
+        let (report, transport) = pending
+            .verify_written_with_policy_returning_transport(
+                da,
+                token.image(),
+                FLASH_WRITE_START,
+                reenter,
+                ReadBackPolicy::AllowPerUnitRestore,
+            )
+            .expect("stripped body read-back verifies");
+        assert_eq!(report.verified, body_len);
+        assert_eq!(
+            &transport.memory()[body_len..PROFILE_V1_13.size],
+            &[0xFF; 4],
+            "trailing 4 bytes past body_len must stay erased 0xFF"
+        );
+    }
+
+    #[test]
+    fn transplanted_vendor_image_writes_backup_mac_and_verifies() {
+        let mut backup = stock_image();
+        let expected_mac = [0x00, 0x1B, 0xC1, 0xAB, 0xCD, 0xEF];
+        backup[BT_MAC_OFFSET..BT_MAC_OFFSET + BT_MAC_LEN].copy_from_slice(&expected_mac);
+
+        let vendor_body = vec![0xFFu8; PROFILE_V1_13.body_size()];
+        let mut vendor_src = stock_image();
+        vendor_src[BT_MAC_OFFSET..BT_MAC_OFFSET + BT_MAC_LEN].copy_from_slice(&[0xFF; 6]);
+        let token = VendorImage {
+            profile: &PROFILE_V1_13,
+            image: &vendor_src[..vendor_body.len()],
+            trailer: TrailerKind::AlreadyStripped,
+        };
+        let transplanted = token
+            .transplant_mac_from_backup(&backup)
+            .expect("transplant MAC from backup");
+        assert_eq!(transplanted.mac(), expected_mac);
+        assert_eq!(
+            read_bt_mac_from_image(transplanted.image()),
+            Some(expected_mac)
+        );
+
+        let mut device = FakeDa::with_firmware(&backup);
+        assert_eq!(
+            enter_download_agent(&mut device).first().copied(),
+            Some(0xC0)
+        );
+        let mut da = DownloadAgent::new(device);
+        let pending = da
+            .write_vendor_with_mac_transplant_with_progress(
+                Confirmation::granted(),
+                &backup,
+                &transplanted,
+                &mut |_, _| {},
+            )
+            .expect("transplanted vendor write succeeds");
+        let (report, transport) = pending
+            .verify_written_with_policy_returning_transport(
+                da,
+                transplanted.image(),
+                FLASH_WRITE_START,
+                reenter,
+                ReadBackPolicy::AllowPerUnitRestore,
+            )
+            .expect("transplanted vendor read-back verifies");
+        assert_eq!(report.verified, PROFILE_V1_13.body_size());
+        assert_eq!(
+            &transport.memory()[BT_MAC_OFFSET..BT_MAC_OFFSET + BT_MAC_LEN],
+            &expected_mac
+        );
+    }
+
+    #[test]
+    fn write_plan_and_unverified_plan_count_diffs_against_erased_tail_dump() {
+        use m241_core::firmware::crc32_ieee;
+        use m241_core::firmware::image::FW_SIZE_OFFSET;
+
+        let body_len = PROFILE_V1_13.body_size();
+        let mut backup = stock_image();
+        backup[FW_SIZE_OFFSET..FW_SIZE_OFFSET + 4]
+            .copy_from_slice(&(body_len as u32).to_le_bytes());
+
+        // Patched image with 4-byte CRC-32 trailer stripped to 406,616 bytes.
+        let mut patched_raw = patched_image();
+        patched_raw[FW_SIZE_OFFSET..FW_SIZE_OFFSET + 4]
+            .copy_from_slice(&(body_len as u32).to_le_bytes());
+        let crc = crc32_ieee(&patched_raw[..body_len]);
+        patched_raw[body_len..].copy_from_slice(&crc.to_le_bytes());
+        let prepared = inspect_and_strip_crc32(&patched_raw).expect("valid CRC-32");
+        assert_eq!(prepared.payload.len(), body_len);
+
+        let plan = write_plan(&PROFILE_V1_13, &backup, prepared.payload)
+            .expect("stripped patched image matches 406,620B erased-tail dump");
+        assert_eq!(plan.write_length, body_len);
+        assert_eq!(plan.differing_bytes, Some(3));
+        assert_eq!(plan.differing_offsets, PATCH_OFFSETS.to_vec());
+
+        // Identical stripped image against erased-tail dump reports 0 differing bytes.
+        let identical_plan = write_plan(&PROFILE_V1_13, &backup, &backup[..body_len])
+            .expect("identical body matches erased-tail dump");
+        assert_eq!(identical_plan.differing_bytes, Some(0));
+        assert!(identical_plan.differing_offsets.is_empty());
+
+        // Unverified plan also counts diffs against an erased-tail dump.
+        let mut custom_raw = backup[..body_len].to_vec();
+        custom_raw[0x1000] ^= 0x55;
+        let custom_crc = crc32_ieee(&custom_raw);
+        custom_raw.extend_from_slice(&custom_crc.to_le_bytes());
+        let unverified = accept_unverified_image(&custom_raw).expect("valid unverified CRC-32");
+        let unverified_plan = write_plan_unverified(Some(&backup), &unverified);
+        assert_eq!(unverified_plan.write_length, body_len);
+        assert_eq!(unverified_plan.differing_bytes, Some(1));
+        assert_eq!(unverified_plan.differing_offsets, vec![0x1000]);
+
+        // Non-FF trailing bytes in backup must NOT be treated as compatible erased tail.
+        let mut non_ff_backup = backup;
+        non_ff_backup[body_len] = 0x00;
+        let mismatch_plan = write_plan_unverified(Some(&non_ff_backup), &unverified);
+        assert_eq!(mismatch_plan.differing_bytes, None);
     }
 }
 
@@ -5837,6 +6331,82 @@ mod loader_tests {
             format!("{err}").contains("0xC0 report"),
             "the refusal says what was missing: {err}"
         );
+    }
+
+    #[test]
+    fn write_image_multi_chunk_rejects_corrupted_previous_chunk_trailing_echo() {
+        #[derive(Debug)]
+        struct CannedEcho {
+            reply: Vec<u8>,
+            cursor: usize,
+        }
+
+        impl Transport for CannedEcho {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+                let left = self.reply.len().saturating_sub(self.cursor);
+                if left == 0 || buf.is_empty() {
+                    return Ok(0);
+                }
+                let take = left.min(buf.len());
+                buf[..take].copy_from_slice(&self.reply[self.cursor..self.cursor + take]);
+                self.cursor += take;
+                Ok(take)
+            }
+            fn write_all(&mut self, _buf: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            fn flush(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn clear_input(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn set_baud(&mut self, _baud: u32) -> Result<()> {
+                Ok(())
+            }
+            fn set_control_lines(&mut self, _asserted: bool) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        // 12 bytes (> DA_LOAD_CHUNK = 10) -> chunk 0 (19B) + chunk 1 (11B), total 30B wire, 29B N-1 echo.
+        let payload: Vec<u8> = (0u8..12).collect();
+        let wire = swap_pairs(&payload);
+        let frame0 = Frame::for_bytes(OPCODE_WRITE16, DA_LOAD_ADDRESS, DA_LOAD_CHUNK).expect("f0");
+        let frame1 = Frame::for_bytes(
+            OPCODE_WRITE16,
+            DA_LOAD_ADDRESS + DA_LOAD_CHUNK as u32,
+            payload.len() - DA_LOAD_CHUNK,
+        )
+        .expect("f1");
+        let mut full_wire = Vec::new();
+        full_wire.extend_from_slice(&frame0.to_bytes());
+        full_wire.extend_from_slice(&wire[..DA_LOAD_CHUNK]);
+        full_wire.extend_from_slice(&frame1.to_bytes());
+        full_wire.extend_from_slice(&wire[DA_LOAD_CHUNK..]);
+        let valid_echo = full_wire[..full_wire.len() - 1].to_vec();
+
+        let mut ok_transport = CannedEcho {
+            reply: valid_echo.clone(),
+            cursor: 0,
+        };
+        DaLoader::new(&mut ok_transport)
+            .with_reply_timeout(Duration::from_millis(50))
+            .write_image(&payload)
+            .expect("valid multi-chunk echo succeeds");
+
+        // Corrupt only byte index 18 (chunk 0's trailing byte echo).
+        let mut corrupt_echo = valid_echo;
+        corrupt_echo[18] ^= 0xFF;
+        let mut bad_transport = CannedEcho {
+            reply: corrupt_echo,
+            cursor: 0,
+        };
+        let err = DaLoader::new(&mut bad_transport)
+            .with_reply_timeout(Duration::from_millis(50))
+            .write_image(&payload)
+            .expect_err("corrupted chunk 0 trailing echo must fail");
+        assert!(matches!(err, Error::Framing { .. }), "got {err}");
     }
 
     // -- 0xD6 --------------------------------------------------------------

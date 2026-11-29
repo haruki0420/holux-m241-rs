@@ -36,7 +36,9 @@ use crate::protocol::brom::{
     OPCODE_READ16, OPCODE_READ32,
 };
 use crate::protocol::frame::{checksum_xor16, swap_pairs};
-use crate::protocol::pmtk::{NMEA_BAUD, checksum, line as pmtk_line};
+use crate::protocol::pmtk::{
+    BT_MAC_LEN, NMEA_BAUD, checksum, line as pmtk_line, parse_bt_mac_fields,
+};
 use crate::protocol::port::Transport;
 
 /// The firmware base the fake chip maps its flash window at.
@@ -104,6 +106,12 @@ pub struct FakeDevice {
     /// Number of upcoming log reads the device will answer only after the
     /// client's timeout (zero means "answer normally").
     drop_log_replies: u32,
+    /// Simulated Bluetooth MAC address answered by `$PMTK492` and updated by `$PMTK392`.
+    bt_mac: [u8; BT_MAC_LEN],
+    /// Whether `$PMTK492` is ignored (simulates a firmware/route without MAC query support).
+    reject_pmtk492: bool,
+    /// Whether `$PMTK392` returns status 2 (refusal) instead of status 3.
+    reject_pmtk392: bool,
     /// Whether the frame currently being assembled is echoed back.
     ///
     /// Reads, writes and checksums are echoed byte for byte; a jump is not,
@@ -143,8 +151,38 @@ impl FakeDevice {
             model: model.to_owned(),
             sdk: sdk.to_owned(),
             drop_log_replies: 0,
+            bt_mac: [0x00, 0x1B, 0xC1, 0x01, 0x02, 0x03],
+            reject_pmtk492: false,
+            reject_pmtk392: false,
             echo_frame: true,
         }
+    }
+
+    /// Set the Bluetooth MAC address reported by `$PMTK492`.
+    #[must_use]
+    pub fn with_bt_mac(mut self, mac: [u8; BT_MAC_LEN]) -> Self {
+        self.bt_mac = mac;
+        self
+    }
+
+    /// Make `$PMTK492` go unanswered (for timeout/fallback tests).
+    #[must_use]
+    pub fn without_pmtk492(mut self) -> Self {
+        self.reject_pmtk492 = true;
+        self
+    }
+
+    /// Make `$PMTK392` reply with a rejection status (`2`) instead of `3`.
+    #[must_use]
+    pub fn rejecting_pmtk392(mut self) -> Self {
+        self.reject_pmtk392 = true;
+        self
+    }
+
+    /// The simulated Bluetooth MAC address.
+    #[must_use]
+    pub fn bt_mac(&self) -> [u8; BT_MAC_LEN] {
+        self.bt_mac
     }
 
     /// Load a firmware image into the flash window.
@@ -399,6 +437,31 @@ impl FakeDevice {
                     "PMTK705,{},{},{},{}",
                     self.release, self.build, self.model, self.sdk
                 )));
+            } else if body == "PMTK492" {
+                if !self.reject_pmtk492 {
+                    self.queue_line(&pmtk_line(&format!(
+                        "PMTK592,{:02X}{:02X}{:02X},{:02X}{:02X}{:02X}",
+                        self.bt_mac[0],
+                        self.bt_mac[1],
+                        self.bt_mac[2],
+                        self.bt_mac[3],
+                        self.bt_mac[4],
+                        self.bt_mac[5]
+                    )));
+                }
+            } else if let Some(rest) = body.strip_prefix("PMTK392,") {
+                let mut mac_parts = rest.split(',');
+                if let (Some(high), Some(low), None) =
+                    (mac_parts.next(), mac_parts.next(), mac_parts.next())
+                    && let Ok(mac) = parse_bt_mac_fields(high, low)
+                {
+                    if self.reject_pmtk392 {
+                        self.queue_line(&pmtk_line("PMTK001,392,2"));
+                    } else {
+                        self.bt_mac = mac;
+                        self.queue_line(&pmtk_line("PMTK001,392,3"));
+                    }
+                }
             }
             return;
         }
@@ -1493,6 +1556,27 @@ mod tests {
         let err = client
             .log_resume()
             .expect_err("must skip subcommand 7 ACK and see subcommand 4 refusal");
+        assert!(matches!(err, Error::Rejected { .. }), "got {err}");
+    }
+
+    #[test]
+    fn fake_device_answers_pmtk492_and_updates_bt_mac_via_pmtk392() {
+        let initial = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+        let updated = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        let device = FakeDevice::new().with_bt_mac(initial);
+        let mut client =
+            PmtkClient::new(device).with_reply_timeout(std::time::Duration::from_millis(50));
+        assert_eq!(client.query_bt_mac().expect("query MAC"), initial);
+        client.set_bt_mac(updated).expect("set MAC");
+        assert_eq!(client.transport_mut().bt_mac(), updated);
+        assert_eq!(client.query_bt_mac().expect("query updated MAC"), updated);
+
+        let rejected = FakeDevice::new().rejecting_pmtk392();
+        let mut client_rej =
+            PmtkClient::new(rejected).with_reply_timeout(std::time::Duration::from_millis(50));
+        let err = client_rej
+            .set_bt_mac(updated)
+            .expect_err("rejected PMTK392 must fail");
         assert!(matches!(err, Error::Rejected { .. }), "got {err}");
     }
 }

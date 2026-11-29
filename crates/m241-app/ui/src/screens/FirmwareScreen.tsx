@@ -6,6 +6,8 @@ import type { DeviceProbeController } from "../hooks/useDeviceProbe";
 import { pickOpenFile, pickSaveFile } from "../lib/dialog";
 import { formatCount, formatHexOffset } from "../lib/format";
 import {
+  fwBromRestart,
+  fwDaRestart,
   fwDump,
   fwFlash,
   fwInspect,
@@ -18,7 +20,50 @@ import {
   type FwInspectDto,
   type FwPatchOutcome,
   type FwProbeDaOutcome,
+  type FwRestartOutcome,
+  type PortInfo,
 } from "../lib/ipc";
+
+function isBluetoothSppPort(portName: string, ports: readonly PortInfo[]): boolean {
+  const trimmed = portName.trim();
+  if (trimmed === "") {
+    return false;
+  }
+  const lower = trimmed.toLowerCase();
+  const leaf = lower.split(/[\\/]/).pop() ?? "";
+  if (leaf.startsWith("rfcomm")) {
+    return true;
+  }
+  return ports.some(
+    (entry) => entry.name.toLowerCase() === lower && entry.kind === "bluetooth",
+  );
+}
+
+function formatCrc32Status(status: string): string {
+  switch (status) {
+    case "verified_stripped":
+      return "検証一致（末尾 4B 切り離し済み）";
+    case "erased_dump":
+      return "実機ダンプ（末尾 FF FF FF FF 保持）";
+    case "crc_mismatch":
+      return "不一致（書き込み不可）";
+    default:
+      return "末尾 CRC 宣言なし";
+  }
+}
+
+function formatBtMacMethod(method: string): string {
+  switch (method) {
+    case "pmtk_restored":
+      return "$PMTK492 退避 → $PMTK392 復元済み";
+    case "backup_transplanted":
+      return "バックアップ 0xF8..0xFD 移植";
+    case "pmtk_restore_failed":
+      return "再起動後の復元失敗（手動確認が必要）";
+    default:
+      return "対象外";
+  }
+}
 
 const FLASH_MODES: ReadonlyArray<{
   id: FlashMode;
@@ -55,6 +100,7 @@ const FLASH_MODES: ReadonlyArray<{
  */
 export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
   const port = device.activePort;
+  const isBluetoothPort = isBluetoothSppPort(port, device.ports);
 
   // Step 1: Backup
   const [assumeBrom, setAssumeBrom] = useState(false);
@@ -101,6 +147,14 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
     null,
   );
 
+  // Recovery: soft restart from BootROM / DA RAM
+  const [restarting, setRestarting] = useState(false);
+  const [restartOutcome, setRestartOutcome] = useState<FwRestartOutcome | null>(null);
+  const [restartError, setRestartError] = useState<{
+    message: string;
+    hint: string | null;
+  } | null>(null);
+
   const inspectTicket = useRef(0);
 
   const runInspect = useCallback(async (img: string, bak: string) => {
@@ -141,10 +195,12 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
   }, [imagePath, backupPath, runInspect]);
 
   const handleDump = async () => {
-    if (port === "") {
+    if (port === "" || isBluetoothPort) {
       setDumpError({
-        message: "シリアルポートが選択されていません",
-        hint: "上部ヘッダーでポートを選択または手動入力してください。",
+        message: isBluetoothPort
+          ? "Bluetooth SPP ポートではバックアップ取得を実行できません"
+          : "シリアルポートが選択されていません",
+        hint: "有線 USB ケーブルのポートを上部ヘッダーで選択してください。",
       });
       return;
     }
@@ -252,7 +308,12 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
   };
 
   const handleProbeDa = async () => {
-    if (port === "" || daPath.trim() === "" || probeConfirmWord.trim() !== "PROBE") {
+    if (
+      port === "" ||
+      isBluetoothPort ||
+      daPath.trim() === "" ||
+      probeConfirmWord.trim() !== "PROBE"
+    ) {
       return;
     }
     setProbingDa(true);
@@ -276,10 +337,12 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
 
   const canFlash =
     !flashing &&
+    !isBluetoothPort &&
     port !== "" &&
     imagePath.trim() !== "" &&
     backupPath.trim() !== "" &&
     daPath.trim() !== "" &&
+    inspect?.crc32Status !== "crc_mismatch" &&
     (!needsRiskAck || riskAgreed) &&
     writeConfirmWord.trim() === "WRITE";
 
@@ -309,6 +372,40 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
     }
   };
 
+  const handleBromRestart = async () => {
+    if (restarting || port === "" || isBluetoothPort) {
+      return;
+    }
+    setRestarting(true);
+    setRestartError(null);
+    setRestartOutcome(null);
+    try {
+      const result = await fwBromRestart(port, assumeBrom);
+      setRestartOutcome(result);
+    } catch (error) {
+      setRestartError(splitError(error));
+    } finally {
+      setRestarting(false);
+    }
+  };
+
+  const handleDaRestart = async () => {
+    if (restarting || port === "" || isBluetoothPort) {
+      return;
+    }
+    setRestarting(true);
+    setRestartError(null);
+    setRestartOutcome(null);
+    try {
+      const result = await fwDaRestart(port);
+      setRestartOutcome(result);
+    } catch (error) {
+      setRestartError(splitError(error));
+    } finally {
+      setRestarting(false);
+    }
+  };
+
   return (
     <div className="min-h-0 flex-1 overflow-y-auto bg-white">
       <div className="mx-auto max-w-3xl space-y-6 px-6 py-6 text-[14px]">
@@ -328,20 +425,32 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
             本体からバックアップ取得や書き込みを行うには、上部ヘッダーからポートを選択または手動入力してください。
           </DadsBanner>
         ) : (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--dads-border-control)] bg-[var(--dads-surface-50)] px-3.5 py-2.5 text-[13px]">
-            <div>
-              <span className="font-bold">対象ポート: </span>
-              <span className="mono font-bold text-[var(--dads-ink)]">{port}</span>
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--dads-border-control)] bg-[var(--dads-surface-50)] px-3.5 py-2.5 text-[13px]">
+              <div>
+                <span className="font-bold">対象ポート: </span>
+                <span className="mono font-bold text-[var(--dads-ink)]">{port}</span>
+              </div>
+              <label className="flex cursor-pointer items-center gap-2 text-[12px] font-bold">
+                <input
+                  type="checkbox"
+                  className="dads-checkbox"
+                  checked={assumeBrom}
+                  onChange={(event) => setAssumeBrom(event.target.checked)}
+                />
+                <span>すでに BootROM で待機中として接続する (--assume-brom)</span>
+              </label>
             </div>
-            <label className="flex cursor-pointer items-center gap-2 text-[12px] font-bold">
-              <input
-                type="checkbox"
-                className="dads-checkbox"
-                checked={assumeBrom}
-                onChange={(event) => setAssumeBrom(event.target.checked)}
-              />
-              <span>すでに BootROM で待機中として接続する (--assume-brom)</span>
-            </label>
+            {isBluetoothPort ? (
+              <DadsBanner
+                type="warning"
+                title="Bluetooth SPP ポートではファームウェア操作を実行できません"
+              >
+                選択中のポート <span className="mono font-bold">{port}</span> は Bluetooth SPP
+                ポートのため、バックアップ吸い出し・DA 確認・書き込み・ソフト再起動は無効化されています。ファームウェア操作には有線
+                USB ケーブルを接続して選択してください（端末情報とトラックログ取得は Bluetooth でも利用できます）。
+              </DadsBanner>
+            ) : null}
           </div>
         )}
 
@@ -373,7 +482,7 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
               className="dads-btn"
               data-variant="solid-fill"
               data-size="sm"
-              disabled={dumping || port === ""}
+              disabled={dumping || port === "" || isBluetoothPort}
               onClick={() => void handleDump()}
             >
               <Usb size={14} strokeWidth={2} aria-hidden="true" />
@@ -591,6 +700,7 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
                     data-size="sm"
                     disabled={
                       probingDa ||
+                      isBluetoothPort ||
                       port === "" ||
                       daPath.trim() === "" ||
                       probeConfirmWord.trim() !== "PROBE"
@@ -692,6 +802,26 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
                       <span className="mono font-bold">{formatCount(inspect.imageBytes)} B</span>
                     </div>
                     <div>
+                      実書込サイズ:{" "}
+                      <span className="mono font-bold">
+                        {inspect.payloadBytes === null
+                          ? "CRC 不正（書込不可）"
+                          : `${formatCount(inspect.payloadBytes)} B`}
+                      </span>
+                    </div>
+                    <div>
+                      末尾 CRC-32:{" "}
+                      <span
+                        className={
+                          inspect.crc32Status === "crc_mismatch"
+                            ? "font-bold text-[var(--dads-error)]"
+                            : "font-bold"
+                        }
+                      >
+                        {formatCrc32Status(inspect.crc32Status)}
+                      </span>
+                    </div>
+                    <div>
                       プロファイル:{" "}
                       <span className="mono font-bold">{inspect.profile ?? "未判定"}</span>
                     </div>
@@ -749,8 +879,43 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
                       バックアップ SHA-256: <span className="mono">{inspect.backupSha256}</span>
                     </div>
                   ) : null}
+                  {inspect.backupBtMac ? (
+                    <div>
+                      バックアップ内 Bluetooth MAC (0xF8..0xFD):{" "}
+                      <span
+                        className={
+                          inspect.backupBtMacIsUnset
+                            ? "mono font-bold text-[var(--dads-error)]"
+                            : "mono font-bold"
+                        }
+                      >
+                        {inspect.backupBtMac}
+                        {inspect.backupBtMacIsUnset ? "（未設定 / FF 埋め）" : ""}
+                      </span>
+                    </div>
+                  ) : null}
                 </div>
               </DadsBanner>
+
+              {mode === "vendor" && (assumeBrom || inspect.backupBtMacIsUnset) ? (
+                <DadsBanner type="warning" title="vendor モードの Bluetooth MAC 保護に関する注意">
+                  <ul className="list-disc space-y-1 pl-5 text-[12px]">
+                    {assumeBrom ? (
+                      <li>
+                        --assume-brom が有効なため NMEA $PMTK492 退避はスキップされ、公式 SHA-256
+                        検証後にバックアップの 0xF8..0xFD を移植するフォールバック経路になります。
+                      </li>
+                    ) : null}
+                    {inspect.backupBtMacIsUnset ? (
+                      <li>
+                        バックアップ内の Bluetooth MAC が FF:FF:FF:FF:FF:FF
+                        のため、NMEA $PMTK492 が利用できないフォールバック経路では本体の MAC
+                        が未設定値で上書きされます。
+                      </li>
+                    ) : null}
+                  </ul>
+                </DadsBanner>
+              ) : null}
 
               {inspect.warnings.length > 0 ? (
                 <DadsBanner type="warning" title="検査時の注意事項">
@@ -877,41 +1042,75 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
           </div>
 
           {flashOutcome ? (
-            <DadsBanner type="success" title="ファームウェア書き込みと読み戻し照合が完了しました">
-              <dl className="grid grid-cols-1 gap-1 text-[12px] tabular-nums sm:grid-cols-2">
-                <div>
-                  ポート: <span className="mono font-bold">{flashOutcome.port}</span>
-                </div>
-                <div>
-                  モード: <span className="mono font-bold">{flashOutcome.mode}</span>
-                </div>
-                <div>
-                  書き込みバイト数:{" "}
-                  <span className="mono font-bold">{formatCount(flashOutcome.bytesWritten)} B</span>
-                </div>
-                <div>
-                  所要時間:{" "}
-                  <span className="mono font-bold">
-                    {(flashOutcome.elapsedMs / 1000).toFixed(1)} 秒
-                  </span>
-                </div>
-                <div>
-                  読み戻し照合:{" "}
-                  <span className="font-bold text-[var(--dads-success)]">
-                    {flashOutcome.verifiedReadBack ? "一致" : "不一致"}
-                  </span>
-                </div>
-                <div>
-                  個体データ復元バイト数 (restoredPerUnitBytes):{" "}
-                  <span className="mono font-bold">
-                    {formatCount(flashOutcome.restoredPerUnitBytes)} B
-                  </span>
-                </div>
-                <div className="truncate sm:col-span-2">
-                  イメージ SHA-256: <span className="mono">{flashOutcome.imageSha256}</span>
-                </div>
-              </dl>
-            </DadsBanner>
+            <div className="space-y-3">
+              <DadsBanner type="success" title="ファームウェア書き込みと読み戻し照合が完了しました">
+                <dl className="grid grid-cols-1 gap-1 text-[12px] tabular-nums sm:grid-cols-2">
+                  <div>
+                    ポート: <span className="mono font-bold">{flashOutcome.port}</span>
+                  </div>
+                  <div>
+                    モード: <span className="mono font-bold">{flashOutcome.mode}</span>
+                  </div>
+                  <div>
+                    書き込みバイト数:{" "}
+                    <span className="mono font-bold">
+                      {formatCount(flashOutcome.bytesWritten)} B
+                    </span>
+                  </div>
+                  <div>
+                    所要時間:{" "}
+                    <span className="mono font-bold">
+                      {(flashOutcome.elapsedMs / 1000).toFixed(1)} 秒
+                    </span>
+                  </div>
+                  <div>
+                    読み戻し照合:{" "}
+                    <span className="font-bold text-[var(--dads-success)]">
+                      {flashOutcome.verifiedReadBack ? "一致" : "不一致"}
+                    </span>
+                  </div>
+                  <div>
+                    個体データ復元バイト数 (restoredPerUnitBytes):{" "}
+                    <span className="mono font-bold">
+                      {formatCount(flashOutcome.restoredPerUnitBytes)} B
+                    </span>
+                  </div>
+                  <div>
+                    書き込み後ソフト再起動:{" "}
+                    <span
+                      className={
+                        flashOutcome.restarted
+                          ? "font-bold text-[var(--dads-success)]"
+                          : "font-bold text-[var(--dads-error)]"
+                      }
+                    >
+                      {flashOutcome.restarted
+                        ? "完了（電池抜き差し不要）"
+                        : "未完了（下の復旧再起動または電池抜き差しが必要）"}
+                    </span>
+                  </div>
+                  <div>
+                    Bluetooth MAC 保護:{" "}
+                    <span className="mono font-bold">
+                      {formatBtMacMethod(flashOutcome.btMacMethod)}
+                      {flashOutcome.btMac ? ` (${flashOutcome.btMac})` : ""}
+                    </span>
+                  </div>
+                  <div className="truncate sm:col-span-2">
+                    イメージ SHA-256: <span className="mono">{flashOutcome.imageSha256}</span>
+                  </div>
+                </dl>
+              </DadsBanner>
+              {flashOutcome.warnings.length > 0 ? (
+                <DadsBanner type="warning" title="書き込み中の注意事項">
+                  <ul className="list-disc space-y-1 pl-5 text-[12px]">
+                    {flashOutcome.warnings.map((warn, idx) => (
+                      <li key={idx}>{warn}</li>
+                    ))}
+                  </ul>
+                </DadsBanner>
+              ) : null}
+            </div>
           ) : null}
 
           {flashError ? (
@@ -920,6 +1119,59 @@ export function FirmwareScreen({ device }: { device: DeviceProbeController }) {
               {flashError.hint ? <p className="mt-1">{flashError.hint}</p> : null}
             </DadsBanner>
           ) : null}
+
+          {/* Recovery soft restart */}
+          <div className="border-t border-[var(--dads-border-divider)] pt-4 space-y-2.5">
+            <h3 className="text-[14px] font-bold text-[var(--dads-ink)]">
+              復旧・ソフト再起動（電池抜き差しなしでの復帰）
+            </h3>
+            <p className="text-[12px] leading-relaxed text-[var(--dads-ink-sub)]">
+              書き込みや検査の途中で BootROM または DA 待機状態に残った端末を、フラッシュに書き込まずファームウェアへ戻します（有線
+              USB ポート専用）。
+            </p>
+            <div className="flex flex-wrap gap-2.5">
+              <button
+                type="button"
+                className="dads-btn"
+                data-variant="outline"
+                data-size="sm"
+                disabled={restarting || port === "" || isBluetoothPort}
+                onClick={() => void handleBromRestart()}
+              >
+                <RefreshCw
+                  size={14}
+                  strokeWidth={2}
+                  aria-hidden="true"
+                  className={restarting ? "animate-spin" : ""}
+                />
+                <span>{restarting ? "再起動中…" : "BootROM からソフト再起動"}</span>
+              </button>
+              <button
+                type="button"
+                className="dads-btn"
+                data-variant="outline"
+                data-size="sm"
+                disabled={restarting || port === "" || isBluetoothPort}
+                onClick={() => void handleDaRestart()}
+              >
+                <span>DA 待機状態から再起動</span>
+              </button>
+            </div>
+            {restartOutcome ? (
+              <DadsBanner type="success" title="ソフト再起動コマンドを送信しました">
+                <p className="text-[12px]">
+                  ポート <span className="mono font-bold">{restartOutcome.port}</span> へ{" "}
+                  <span className="mono font-bold">{restartOutcome.method}</span> を実行しました。
+                </p>
+              </DadsBanner>
+            ) : null}
+            {restartError ? (
+              <DadsBanner type="error" title="ソフト再起動に失敗しました">
+                <p className="font-bold">{restartError.message}</p>
+                {restartError.hint ? <p className="mt-1">{restartError.hint}</p> : null}
+              </DadsBanner>
+            ) : null}
+          </div>
         </section>
       </div>
     </div>

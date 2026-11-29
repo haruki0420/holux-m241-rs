@@ -393,6 +393,14 @@ pub struct FirmwareProfile {
     pub device_type: &'static str,
 }
 
+impl FirmwareProfile {
+    /// Firmware body length in bytes, excluding the 4-byte distribution trailer.
+    #[must_use]
+    pub const fn body_size(&self) -> usize {
+        self.size - 4
+    }
+}
+
 impl fmt::Display for FirmwareProfile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(

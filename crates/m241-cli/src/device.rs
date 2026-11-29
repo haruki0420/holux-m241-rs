@@ -744,6 +744,7 @@ mod tests {
         let links = FakePorts::with_ports(vec![PortEntry {
             name: String::from("/dev/ttyUSB0"),
             cable: Some(Cable::Cp210x),
+            kind: m241_core::protocol::port::PortKind::Usb,
             likely: true,
             description: Some(String::from("CP2102 USB to UART Bridge")),
         }]);
@@ -764,6 +765,7 @@ mod tests {
         let links = FakePorts::with_ports(vec![PortEntry {
             name: String::from("COM3"),
             cable: Some(Cable::Ch340),
+            kind: m241_core::protocol::port::PortKind::Usb,
             likely: true,
             description: None,
         }]);
@@ -782,6 +784,7 @@ mod tests {
         let links = FakePorts::with_ports(vec![PortEntry {
             name: String::from("/dev/ttyS0"),
             cable: None,
+            kind: m241_core::protocol::port::PortKind::Pci,
             likely: false,
             description: Some(String::from("pci")),
         }]);
@@ -853,12 +856,14 @@ mod tests {
             PortEntry {
                 name: String::from("/dev/ttyUSB0"),
                 cable: Some(Cable::Cp210x),
+                kind: m241_core::protocol::port::PortKind::Usb,
                 likely: true,
                 description: None,
             },
             PortEntry {
                 name: String::from("/dev/ttyUSB1"),
                 cable: Some(Cable::Cp210x),
+                kind: m241_core::protocol::port::PortKind::Usb,
                 likely: true,
                 description: None,
             },
@@ -900,12 +905,14 @@ mod tests {
             PortEntry {
                 name: String::from("a"),
                 cable: None,
+                kind: m241_core::protocol::port::PortKind::Unknown,
                 likely: false,
                 description: None,
             },
             PortEntry {
                 name: String::from("b"),
                 cable: Some(Cable::Ftdi),
+                kind: m241_core::protocol::port::PortKind::Usb,
                 likely: true,
                 description: None,
             },
@@ -937,6 +944,7 @@ mod tests {
         let with_ports = FakePorts::with_ports(vec![PortEntry {
             name: String::from("/dev/ttyUSB0"),
             cable: Some(Cable::Cp210x),
+            kind: m241_core::protocol::port::PortKind::Usb,
             likely: true,
             description: Some(String::from("CP2102")),
         }]);

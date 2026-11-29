@@ -18,7 +18,7 @@ use std::rc::Rc;
 use std::sync::Mutex;
 
 use m241_core::protocol::pmtk;
-use m241_core::protocol::port::Transport;
+use m241_core::protocol::port::{PortKind, Transport};
 use m241_core::protocol::simulator::FakeDevice;
 use m241_core::{Error, Result};
 use serde_json::Value;
@@ -257,6 +257,7 @@ impl Links for ScriptedLinks {
             cable: Some(Cable::Cp210x),
             likely: true,
             description: None,
+            kind: PortKind::Usb,
         }])
     }
 
@@ -522,6 +523,7 @@ impl FakePorts {
                 cable: Some(Cable::Cp210x),
                 likely: true,
                 description: Some(String::from("simulated M-241")),
+                kind: PortKind::Usb,
             }],
             device: Some(device),
         }
@@ -708,7 +710,7 @@ pub mod fake_da {
     use m241_core::Result;
     use m241_core::protocol::brom::{BASE_ADDR_DA, OPCODE_JUMP, OPCODE_READ32, OPCODE_WRITE16};
     use m241_core::protocol::frame::swap_pairs;
-    use m241_core::protocol::port::Transport;
+    use m241_core::protocol::port::{PortKind, Transport};
     use m241_flash::da::{ACK, NAK, OPCODE_READ_RANGE, byte_sum};
 
     use crate::link::{Cable, Links, Opened, PortEntry};
@@ -1237,6 +1239,7 @@ pub mod fake_da {
                 cable: Some(Cable::Cp210x),
                 likely: true,
                 description: Some(String::from("simulated M-241")),
+                kind: PortKind::Usb,
             }])
         }
 
@@ -1296,7 +1299,7 @@ pub mod da_write {
     use std::rc::Rc;
 
     use m241_core::Result;
-    use m241_core::protocol::port::Transport;
+    use m241_core::protocol::port::{PortKind, Transport};
     use m241_flash::simulator::FakeDa;
 
     use crate::link::{Cable, Links, Opened, PortEntry};
@@ -1345,6 +1348,8 @@ pub mod da_write {
     pub struct DaWritePorts {
         chip: Rc<RefCell<FakeDa>>,
         opens: Rc<Cell<usize>>,
+        port_name: String,
+        port_kind: PortKind,
     }
 
     impl DaWritePorts {
@@ -1354,7 +1359,17 @@ pub mod da_write {
             Self {
                 chip: Rc::new(RefCell::new(device)),
                 opens: Rc::new(Cell::new(0)),
+                port_name: String::from(FAKE_PORT),
+                port_kind: PortKind::Usb,
             }
+        }
+
+        /// Override the advertised port name and kind (e.g. to test Bluetooth SPP guards).
+        #[must_use]
+        pub fn with_port(mut self, name: &str, kind: PortKind) -> Self {
+            self.port_name = name.to_owned();
+            self.port_kind = kind;
+            self
         }
 
         /// The chip, for assertions after the command returns.
@@ -1373,10 +1388,15 @@ pub mod da_write {
     impl Links for DaWritePorts {
         fn ports(&self) -> Result<Vec<PortEntry>> {
             Ok(vec![PortEntry {
-                name: String::from(FAKE_PORT),
-                cable: Some(Cable::Cp210x),
-                likely: true,
+                name: self.port_name.clone(),
+                cable: if self.port_kind == PortKind::Usb {
+                    Some(Cable::Cp210x)
+                } else {
+                    None
+                },
+                likely: self.port_kind == PortKind::Usb,
                 description: Some(String::from("simulated M-241")),
+                kind: self.port_kind,
             }])
         }
 

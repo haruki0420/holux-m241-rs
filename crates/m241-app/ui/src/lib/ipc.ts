@@ -212,9 +212,13 @@ export type FlashMode = "strict" | "recover" | "vendor" | "unverified";
 /** Result of `fw_inspect`. */
 export type FwInspectDto = {
   imageBytes: number;
+  payloadBytes: number | null;
+  crc32Status: string;
   imageSha256: string;
   backupBytes: number | null;
   backupSha256: string | null;
+  backupBtMac: string | null;
+  backupBtMacIsUnset: boolean;
   profile: string | null;
   wnroPatched: boolean | null;
   diffCount: number | null;
@@ -244,7 +248,17 @@ export type FwFlashOutcome = {
   imageSha256: string;
   verifiedReadBack: boolean;
   restoredPerUnitBytes: number;
+  restarted: boolean;
+  btMacMethod: string;
+  btMac: string | null;
+  warnings: string[];
   elapsedMs: number;
+};
+
+/** Result of `fw_brom_restart` / `fw_da_restart`. */
+export type FwRestartOutcome = {
+  port: string;
+  method: string;
 };
 
 /** `list_ports` — read-only enumeration; never opens a port. */
@@ -363,6 +377,16 @@ export function fwFlash(params: {
   confirmWord: string;
 }): Promise<FwFlashOutcome> {
   return invoke<FwFlashOutcome>("fw_flash", params);
+}
+
+/** `fw_brom_restart` — soft-restart from BootROM back into firmware. */
+export function fwBromRestart(port: string, assumeBrom: boolean): Promise<FwRestartOutcome> {
+  return invoke<FwRestartOutcome>("fw_brom_restart", { port, assumeBrom });
+}
+
+/** `fw_da_restart` — restart out of Download Agent RAM state into firmware. */
+export function fwDaRestart(port: string): Promise<FwRestartOutcome> {
+  return invoke<FwRestartOutcome>("fw_da_restart", { port });
 }
 
 /**

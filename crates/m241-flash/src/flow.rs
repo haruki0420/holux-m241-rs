@@ -25,15 +25,17 @@ use std::time::Duration;
 
 use m241_core::protocol::brom::{BASE_ADDR_FIRMWARE, DEFAULT_BOOTROM_BAUD, DUMP_CHUNK, MtkBootRom};
 use m241_core::protocol::pmtk::{
-    DEFAULT_REPLY_TIMEOUT, DEFAULT_STREAM_WINDOW, EntryTiming, NMEA_BAUD, PmtkClient, StreamState,
+    BT_MAC_LEN, DEFAULT_REPLY_TIMEOUT, DEFAULT_STREAM_WINDOW, EntryTiming, NMEA_BAUD, PmtkClient,
+    StreamState, UNSET_BT_MAC, format_bt_mac,
 };
 use m241_core::protocol::port::Transport;
 use m241_core::{Error, Result};
 
 use crate::da::{
     Confirmation, DaDigest, DaLoadId, DaLoader, DownloadAgent, FLASH_WRITE_LENGTH,
-    FLASH_WRITE_START, PROBE_ADDRESSES, PendingWrite, ReadBackPolicy, UnverifiedImage, VECTOR,
-    VendorImage, WriteReport, check_da_image_against, read_candidates,
+    FLASH_WRITE_START, PROBE_ADDRESSES, PendingWrite, ReadBackPolicy, TransplantedVendorImage,
+    UnverifiedImage, VECTOR, VendorImage, WriteReport, brom_restart as da_brom_restart,
+    check_da_image_against, read_bt_mac_from_image, read_candidates,
 };
 
 /// Bytes a GUI dump reads: the shipped firmware range.
@@ -72,6 +74,73 @@ pub enum Stage {
     ReadingBack,
 }
 
+/// How a `--allow-vendor` flash protected (or attempted to protect) the unit's Bluetooth MAC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacProtectionMethod {
+    /// Not a vendor write; the unit's own backup/image already holds its MAC.
+    NotApplicable,
+    /// Primary route: saved via `$PMTK492`, flashed unmodified vendor payload, soft-restarted,
+    /// and restored via `$PMTK392`.
+    PmtkRestored { mac: [u8; BT_MAC_LEN] },
+    /// Fallback route: `--assume-brom` or `$PMTK492` unavailable; transplanted `0xF8..0xFD`
+    /// from `--backup` after pinned SHA-256 verification.
+    TransplantedFromBackup { mac: [u8; BT_MAC_LEN] },
+    /// Primary route flashed and verified the unmodified vendor payload, but `$PMTK392`
+    /// restore (or trailing soft restart) failed; carries the saved MAC for manual recovery.
+    PmtkRestoreFailed { mac: [u8; BT_MAC_LEN] },
+}
+
+/// Timings for the PMTK/BootROM exchanges inside [`flash_with_timings`].
+#[derive(Debug, Clone, Copy)]
+pub struct PmtkTimings {
+    pub reply_timeout: Duration,
+    pub stream_window: Duration,
+    pub entry_timing: EntryTiming,
+    pub reentry_settle: Duration,
+}
+
+impl PmtkTimings {
+    /// Production timings calibrated against real hardware.
+    #[must_use]
+    pub fn real() -> Self {
+        Self {
+            reply_timeout: DEFAULT_REPLY_TIMEOUT,
+            stream_window: DEFAULT_STREAM_WINDOW,
+            entry_timing: EntryTiming::real(),
+            reentry_settle: REENTRY_SETTLE,
+        }
+    }
+
+    /// Shortened timings for simulator tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn fast() -> Self {
+        Self {
+            reply_timeout: Duration::from_millis(50),
+            stream_window: Duration::from_millis(5),
+            entry_timing: EntryTiming::fast(),
+            reentry_settle: Duration::from_millis(1),
+        }
+    }
+}
+
+impl Default for PmtkTimings {
+    fn default() -> Self {
+        Self::real()
+    }
+}
+
+/// Resolved Bluetooth MAC protection strategy prior to erasing/programming flash.
+#[derive(Debug)]
+pub enum VendorMacResolution {
+    /// Primary NMEA route: live MAC was saved before entering BootROM.
+    PmtkSaved { mac: [u8; BT_MAC_LEN] },
+    /// Fallback route: `--backup`'s `0xF8..0xFD` was transplanted after pinned SHA-256 verification.
+    BackupTransplanted {
+        transplanted: TransplantedVendorImage,
+    },
+}
+
 /// What a running session reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -87,6 +156,10 @@ pub enum Event {
         bytes: usize,
         total: usize,
     },
+    /// Non-fatal safety/operational warning emitted during the flow.
+    Warning(String),
+    /// Bluetooth MAC protection outcome for `--allow-vendor` writes.
+    MacProtection(MacProtectionMethod),
 }
 
 /// Put an open transport where a BootROM read works.
@@ -168,6 +241,187 @@ pub fn probe_bootrom<T: Transport>(transport: T, assume_brom: bool) -> Result<()
     let transport = enter_bootrom(transport, assume_brom)?;
     let mut rom = MtkBootRom::new(transport);
     rom.sync()
+}
+
+/// Enter the BootROM (or connect directly with `assume_brom`), sync, and soft-restart
+/// the chip back into firmware via `0xA1` WRITE16 (`FUN_00101920`).
+///
+/// Never asserts DTR/RTS and touches no flash.
+///
+/// # Errors
+///
+/// BootROM entry refusal, sync timeout, or `0xA1` echo/transport failure.
+pub fn brom_restart<T: Transport>(transport: T, assume_brom: bool) -> Result<()> {
+    let transport = enter_bootrom(transport, assume_brom)?;
+    let mut rom = MtkBootRom::new(transport);
+    rom.sync()?;
+    da_brom_restart(&mut rom)
+}
+
+/// Send the Download Agent's one-byte `0xD9` restart command at BootROM baud.
+///
+/// Used when a previous session left the DA running in RAM; sends no reply-bearing
+/// frames and writes no flash.
+///
+/// # Errors
+///
+/// [`Error::Io`] if baud setting or writing `0xD9` fails.
+pub fn da_restart<T: Transport>(mut transport: T) -> Result<()> {
+    transport.set_baud(DEFAULT_BOOTROM_BAUD)?;
+    let mut da = DownloadAgent::new(transport);
+    da.restart()
+}
+
+/// Enter BootROM while resolving Bluetooth MAC protection for a `--allow-vendor` write.
+///
+/// - When `!assume_brom` and NMEA is streaming, queries `$PMTK492*3D` -> `$PMTK592` first.
+///   On success, enters BootROM and returns [`VendorMacResolution::PmtkSaved`] so the
+///   unmodified vendor payload can be flashed and the MAC restored afterward with `$PMTK392`.
+/// - When `assume_brom`, already in BootROM (`Silent`), or `$PMTK492` fails, falls back
+///   to transplanting `backup`'s `0xF8..0xFD` MAC into the SHA-256-verified vendor payload.
+/// - Emits prominent warnings via `on_warning` when the obtained or backup MAC is
+///   `FF:FF:FF:FF:FF:FF` or when entering a path that cannot protect a non-FF MAC.
+///
+/// # Errors
+///
+/// Entry refusal (`StreamState::Unknown`), transport error, or invalid backup shape.
+pub fn enter_bootrom_for_vendor<T: Transport>(
+    mut transport: T,
+    assume_brom: bool,
+    backup: &[u8],
+    vendor: VendorImage<'_>,
+    timings: PmtkTimings,
+    on_warning: &mut dyn FnMut(&str),
+) -> Result<(T, VendorMacResolution)> {
+    let backup_mac = read_bt_mac_from_image(backup);
+    if backup_mac == Some(UNSET_BT_MAC) {
+        on_warning(
+            "warning: バックアップ内の Bluetooth MAC (0xF8..0xFD) が FF:FF:FF:FF:FF:FF です。",
+        );
+    }
+
+    if assume_brom {
+        on_warning(
+            "warning: --assume-brom 指定のため NMEA $PMTK492 退避はスキップされ、公式 SHA-256 \
+             検証後にバックアップの 0xF8..0xFD を移植します（フォールバック経路）。",
+        );
+        if backup_mac == Some(UNSET_BT_MAC) {
+            on_warning(
+                "warning: 非 FF の Bluetooth MAC を保護できない経路に入りました。バックアップ内 \
+                 MAC も FF:FF:FF:FF:FF:FF のため、本体の Bluetooth MAC が未設定値で上書きされます。",
+            );
+        }
+        let transplanted = vendor.transplant_mac_from_backup(backup)?;
+        transport.set_baud(DEFAULT_BOOTROM_BAUD)?;
+        return Ok((
+            transport,
+            VendorMacResolution::BackupTransplanted { transplanted },
+        ));
+    }
+
+    let mut client = PmtkClient::new(transport)
+        .with_reply_timeout(timings.reply_timeout)
+        .with_stream_window(timings.stream_window)
+        .with_entry_timing(timings.entry_timing);
+
+    match client.probe_stream()? {
+        StreamState::Streaming => match client.query_bt_mac() {
+            Ok(live_mac) => {
+                if live_mac == UNSET_BT_MAC {
+                    on_warning(
+                        "warning: 実機から $PMTK492 で取得した Bluetooth MAC が \
+                         FF:FF:FF:FF:FF:FF です（未設定または消去済み）。",
+                    );
+                }
+                client.enter_bootrom_after(StreamState::Streaming)?;
+                Ok((
+                    client.into_transport(),
+                    VendorMacResolution::PmtkSaved { mac: live_mac },
+                ))
+            }
+            Err(err) => {
+                on_warning(&format!(
+                    "warning: NMEA $PMTK492 で Bluetooth MAC を退避できなかったため（{err}）、\
+                     公式 SHA-256 検証後にバックアップの 0xF8..0xFD を移植するフォールバック経路へ切り替えます。"
+                ));
+                if backup_mac == Some(UNSET_BT_MAC) {
+                    on_warning(
+                        "warning: 非 FF の Bluetooth MAC を保護できない経路に入りました。バックアップ内 \
+                         MAC も FF:FF:FF:FF:FF:FF のため、本体の Bluetooth MAC が未設定値で上書きされます。",
+                    );
+                }
+                let transplanted = vendor.transplant_mac_from_backup(backup)?;
+                client.enter_bootrom_after(StreamState::Streaming)?;
+                Ok((
+                    client.into_transport(),
+                    VendorMacResolution::BackupTransplanted { transplanted },
+                ))
+            }
+        },
+        StreamState::Silent => {
+            on_warning(
+                "warning: 端末がすでに BootROM 待機中のため NMEA $PMTK492 は使用できず、公式 \
+                 SHA-256 検証後にバックアップの 0xF8..0xFD を移植します（フォールバック経路）。",
+            );
+            if backup_mac == Some(UNSET_BT_MAC) {
+                on_warning(
+                    "warning: 非 FF の Bluetooth MAC を保護できない経路に入りました。バックアップ内 \
+                     MAC も FF:FF:FF:FF:FF:FF のため、本体の Bluetooth MAC が未設定値で上書きされます。",
+                );
+            }
+            let transplanted = vendor.transplant_mac_from_backup(backup)?;
+            let mut transport = client.into_transport();
+            transport.set_baud(DEFAULT_BOOTROM_BAUD)?;
+            Ok((
+                transport,
+                VendorMacResolution::BackupTransplanted { transplanted },
+            ))
+        }
+        StreamState::Unknown => Err(Error::Safety {
+            reason: String::from(
+                "bytes arrived but no complete NMEA sentence did, so the line state is not \
+                 usable; reconnect the cable and retry, or select the already-in-BootROM route",
+            ),
+        }),
+    }
+}
+
+/// Restore a saved Bluetooth MAC via `$PMTK392` after BootROM `0xA1` soft restart.
+///
+/// Best-effort: flash write and verification have already completed, so a failure here
+/// emits a warning carrying the saved MAC and returns [`MacProtectionMethod::PmtkRestoreFailed`].
+pub fn restore_bt_mac_after_restart<T: Transport>(
+    mut transport: T,
+    mac: [u8; BT_MAC_LEN],
+    timings: PmtkTimings,
+    on_warning: &mut dyn FnMut(&str),
+) -> MacProtectionMethod {
+    std::thread::sleep(timings.reentry_settle);
+    let result = (|| -> Result<()> {
+        transport.set_baud(NMEA_BAUD)?;
+        transport.clear_input()?;
+        let mut client = PmtkClient::new(transport)
+            .with_reply_timeout(timings.reply_timeout)
+            .with_stream_window(timings.stream_window)
+            .with_entry_timing(timings.entry_timing);
+        match client.probe_stream()? {
+            StreamState::Streaming => client.set_bt_mac(mac),
+            StreamState::Silent | StreamState::Unknown => Err(Error::State(String::from(
+                "firmware did not stream NMEA after BootROM soft restart for $PMTK392 restore",
+            ))),
+        }
+    })();
+    match result {
+        Ok(()) => MacProtectionMethod::PmtkRestored { mac },
+        Err(err) => {
+            on_warning(&format!(
+                "warning: フラッシュ書き込みと読み戻し照合は成功しましたが、再起動後の $PMTK392 \
+                 による Bluetooth MAC 復元に失敗しました（退避済み MAC: {}、詳細: {err}）。",
+                format_bt_mac(mac)
+            ));
+            MacProtectionMethod::PmtkRestoreFailed { mac }
+        }
+    }
 }
 
 /// Read the firmware range off the unit. Read-only: no erase, no program.
@@ -281,17 +535,19 @@ fn write_once<T: Transport>(
 ///
 /// This is the CLI's read-back route, including the settle and the one-probe
 /// hand-over. It never asserts DTR/RTS.
-fn reenter_for_read_back<T: Transport>(transport: T) -> Result<T> {
-    std::thread::sleep(REENTRY_SETTLE);
-    let mut transport = transport;
+fn reenter_for_read_back_with_timings<T: Transport>(
+    mut transport: T,
+    timings: PmtkTimings,
+) -> Result<T> {
+    std::thread::sleep(timings.reentry_settle);
     transport.set_baud(NMEA_BAUD)?;
     // The DA conversation leaves bytes queued; a stale byte must not be read as
     // the restarted firmware's stream.
     transport.clear_input()?;
     let mut client = PmtkClient::new(transport)
-        .with_reply_timeout(DEFAULT_REPLY_TIMEOUT)
-        .with_stream_window(DEFAULT_STREAM_WINDOW)
-        .with_entry_timing(EntryTiming::real());
+        .with_reply_timeout(timings.reply_timeout)
+        .with_stream_window(timings.stream_window)
+        .with_entry_timing(timings.entry_timing);
     match client.probe_stream()? {
         StreamState::Streaming => {
             client.enter_bootrom_after(StreamState::Streaming)?;
@@ -304,6 +560,31 @@ fn reenter_for_read_back<T: Transport>(transport: T) -> Result<T> {
              unit with the dump step to see what it holds",
         ))),
     }
+}
+
+fn write_once_resolved<T: Transport>(
+    da: &mut DownloadAgent<T>,
+    request: &FlashRequest<'_>,
+    transplanted: Option<&TransplantedVendorImage>,
+    on_event: &mut dyn FnMut(Event),
+) -> Result<PendingWrite> {
+    if let Some(transplanted) = transplanted {
+        let total = transplanted.image().len();
+        let mut progress = |packets: usize, bytes: usize| {
+            on_event(Event::Write {
+                packets,
+                bytes,
+                total,
+            });
+        };
+        return da.write_vendor_with_mac_transplant_with_progress(
+            request.confirmation,
+            request.backup,
+            transplanted,
+            &mut progress,
+        );
+    }
+    write_once(da, request, on_event)
 }
 
 /// Append a restart note to an error, keeping its variant where one exists.
@@ -347,9 +628,39 @@ pub fn flash<T: Transport>(
     request: &FlashRequest<'_>,
     on_event: &mut dyn FnMut(Event),
 ) -> Result<WriteReport> {
+    flash_with_timings(transport, request, PmtkTimings::real(), on_event)
+}
+
+/// [`flash`] with caller-supplied [`PmtkTimings`] (used by simulator tests).
+///
+/// # Errors
+///
+/// As [`flash`].
+pub fn flash_with_timings<T: Transport>(
+    transport: T,
+    request: &FlashRequest<'_>,
+    timings: PmtkTimings,
+    on_event: &mut dyn FnMut(Event),
+) -> Result<WriteReport> {
     check_da_image_against(request.da, request.da_digest.clone())?;
     on_event(Event::Stage(Stage::Entering));
-    let transport = enter_bootrom(transport, request.assume_brom)?;
+    let (transport, vendor_mac) = if let Some(vendor) = request.vendor {
+        let mut warnings = Vec::new();
+        let (transport, resolution) = enter_bootrom_for_vendor(
+            transport,
+            request.assume_brom,
+            request.backup,
+            vendor,
+            timings,
+            &mut |msg| warnings.push(msg.to_owned()),
+        )?;
+        for warning in warnings {
+            on_event(Event::Warning(warning));
+        }
+        (transport, Some(resolution))
+    } else {
+        (enter_bootrom(transport, request.assume_brom)?, None)
+    };
     let mut rom = MtkBootRom::new(transport);
     rom.sync()?;
     on_event(Event::Stage(Stage::Comparing));
@@ -367,7 +678,11 @@ pub fn flash<T: Transport>(
     });
     on_event(Event::Stage(Stage::Writing));
     let mut da = DownloadAgent::new(rom.into_transport());
-    let pending = match write_once(&mut da, request, on_event) {
+    let transplanted_ref = match &vendor_mac {
+        Some(VendorMacResolution::BackupTransplanted { transplanted }) => Some(transplanted),
+        _ => None,
+    };
+    let pending = match write_once_resolved(&mut da, request, transplanted_ref, on_event) {
         Ok(pending) => pending,
         Err(err) => {
             let restart = da.restart();
@@ -390,13 +705,53 @@ pub fn flash<T: Transport>(
     } else {
         ReadBackPolicy::Strict
     };
-    pending.verify_written_with_policy(
+    let expected_written = match transplanted_ref {
+        Some(transplanted) => transplanted.image(),
+        None => written_image(request),
+    };
+    let (report, transport) = pending.verify_written_with_policy_returning_transport(
         da,
-        written_image(request),
+        expected_written,
         FLASH_WRITE_START,
-        reenter_for_read_back,
+        |transport| reenter_for_read_back_with_timings(transport, timings),
         policy,
-    )
+    )?;
+
+    match vendor_mac {
+        Some(VendorMacResolution::PmtkSaved { mac }) => {
+            if report.restarted {
+                let mut warnings = Vec::new();
+                let method = restore_bt_mac_after_restart(transport, mac, timings, &mut |msg| {
+                    warnings.push(msg.to_owned())
+                });
+                for warning in warnings {
+                    on_event(Event::Warning(warning));
+                }
+                on_event(Event::MacProtection(method));
+            } else {
+                on_event(Event::Warning(format!(
+                    "warning: フラッシュ書込・照合は成功しましたが BootROM 0xA1 ソフト再起動に失敗したため、\
+                     退避済み Bluetooth MAC ({}) の $PMTK392 復元を実行できませんでした。",
+                    format_bt_mac(mac)
+                )));
+                on_event(Event::MacProtection(
+                    MacProtectionMethod::PmtkRestoreFailed { mac },
+                ));
+            }
+        }
+        Some(VendorMacResolution::BackupTransplanted { transplanted }) => {
+            on_event(Event::MacProtection(
+                MacProtectionMethod::TransplantedFromBackup {
+                    mac: transplanted.mac(),
+                },
+            ));
+        }
+        None => {
+            on_event(Event::MacProtection(MacProtectionMethod::NotApplicable));
+        }
+    }
+
+    Ok(report)
 }
 
 /// One `0xD6` page at each candidate address, as the GUI shows it.
@@ -803,6 +1158,167 @@ mod tests {
         assert!(
             fake.borrow().control_lines().is_empty(),
             "the BootROM probe pulsed DTR/RTS"
+        );
+    }
+
+    #[test]
+    fn flow_brom_restart_and_da_restart_transition_fake_da() {
+        let stock = stock_image();
+        let fake = Rc::new(RefCell::new(FakeDa::with_firmware(&stock)));
+        brom_restart(SharedDa(fake.clone()), true).expect("brom_restart succeeds");
+        assert_eq!(fake.borrow().mode(), crate::simulator::Mode::Firmware);
+        assert_eq!(fake.borrow().brom_restart_requests(), 1);
+        assert!(fake.borrow().control_lines().is_empty());
+
+        fake.borrow_mut()
+            .set_modelled(crate::simulator::Modelled::DownloadAgent);
+        da_restart(SharedDa(fake.clone())).expect("da_restart succeeds");
+        assert!(fake.borrow().restarted());
+        assert_eq!(fake.borrow().mode(), crate::simulator::Mode::Firmware);
+    }
+
+    #[test]
+    fn vendor_flash_in_firmware_preserves_bt_mac_via_pmtk492_and_pmtk392() {
+        use m241_core::firmware::{PROFILE_V1_13, TrailerKind};
+
+        let unit_mac = [0x00, 0x1B, 0xC1, 0x11, 0x22, 0x33];
+        let mut backup = stock_image();
+        backup[crate::da::BT_MAC_OFFSET..crate::da::BT_MAC_OFFSET + BT_MAC_LEN]
+            .copy_from_slice(&unit_mac);
+
+        // Vendor body carries FF:FF:FF:FF:FF:FF at 0xF8..0xFD.
+        let mut vendor_body = stock_image()[..PROFILE_V1_13.body_size()].to_vec();
+        vendor_body[crate::da::BT_MAC_OFFSET..crate::da::BT_MAC_OFFSET + BT_MAC_LEN]
+            .copy_from_slice(&UNSET_BT_MAC);
+        let vendor = crate::da::vendor_for_test(
+            &PROFILE_V1_13,
+            &vendor_body,
+            TrailerKind::VerifiedCrc32 {
+                body_len: PROFILE_V1_13.body_size(),
+                crc32: 0,
+            },
+        );
+        let (da, digest) = fake_da();
+        let fake = Rc::new(RefCell::new(
+            FakeDa::in_firmware(&backup)
+                .with_bt_mac(unit_mac)
+                .restoring_per_unit_bytes([0x91, 0x1B, 0xD4, 0xCF]),
+        ));
+
+        let mut req = request(&backup, &vendor_body, &da, digest, false);
+        req.assume_brom = false;
+        req.vendor = Some(vendor);
+
+        let mut mac_outcome = None;
+        let report = flash_with_timings(
+            SharedDa(fake.clone()),
+            &req,
+            PmtkTimings::fast(),
+            &mut |event| {
+                if let Event::MacProtection(method) = event {
+                    mac_outcome = Some(method);
+                }
+            },
+        )
+        .expect("vendor flash primary NMEA MAC path succeeds");
+
+        assert!(report.restarted);
+        assert_eq!(report.restored_per_unit_bytes, 4);
+        assert_eq!(
+            mac_outcome,
+            Some(MacProtectionMethod::PmtkRestored { mac: unit_mac })
+        );
+        let chip = fake.borrow();
+        assert_eq!(chip.pmtk492_requests(), 1);
+        assert_eq!(chip.pmtk392_requests(), &[unit_mac]);
+        assert_eq!(chip.bt_mac(), unit_mac);
+        assert_eq!(
+            &chip.memory()[crate::da::BT_MAC_OFFSET..crate::da::BT_MAC_OFFSET + BT_MAC_LEN],
+            &unit_mac
+        );
+    }
+
+    #[test]
+    fn vendor_flash_falls_back_to_backup_mac_transplant_when_assume_brom_or_pmtk492_unavailable() {
+        use m241_core::firmware::{PROFILE_V1_13, TrailerKind};
+
+        let unit_mac = [0x00, 0x1B, 0xC1, 0x44, 0x55, 0x66];
+        let mut backup = stock_image();
+        backup[crate::da::BT_MAC_OFFSET..crate::da::BT_MAC_OFFSET + BT_MAC_LEN]
+            .copy_from_slice(&unit_mac);
+        let mut vendor_body = stock_image()[..PROFILE_V1_13.body_size()].to_vec();
+        vendor_body[crate::da::BT_MAC_OFFSET..crate::da::BT_MAC_OFFSET + BT_MAC_LEN]
+            .copy_from_slice(&UNSET_BT_MAC);
+        let vendor = crate::da::vendor_for_test(
+            &PROFILE_V1_13,
+            &vendor_body,
+            TrailerKind::VerifiedCrc32 {
+                body_len: PROFILE_V1_13.body_size(),
+                crc32: 0,
+            },
+        );
+        let (da, digest) = fake_da();
+
+        // Case 1: assume_brom = true
+        let fake_brom = Rc::new(RefCell::new(FakeDa::with_firmware(&backup)));
+        let mut req_brom = request(&backup, &vendor_body, &da, digest.clone(), false);
+        req_brom.assume_brom = true;
+        req_brom.vendor = Some(vendor);
+        let mut warnings = Vec::new();
+        let mut method_brom = None;
+        flash_with_timings(
+            SharedDa(fake_brom.clone()),
+            &req_brom,
+            PmtkTimings::fast(),
+            &mut |event| match event {
+                Event::Warning(w) => warnings.push(w),
+                Event::MacProtection(m) => method_brom = Some(m),
+                _ => {}
+            },
+        )
+        .expect("assume_brom fallback succeeds");
+        assert_eq!(
+            method_brom,
+            Some(MacProtectionMethod::TransplantedFromBackup { mac: unit_mac })
+        );
+        assert!(warnings.iter().any(|w| w.contains("--assume-brom")));
+        assert_eq!(fake_brom.borrow().pmtk492_requests(), 0);
+        assert_eq!(
+            &fake_brom.borrow().memory()
+                [crate::da::BT_MAC_OFFSET..crate::da::BT_MAC_OFFSET + BT_MAC_LEN],
+            &unit_mac
+        );
+
+        // Case 2: firmware streaming NMEA, but $PMTK492 unanswered -> fallback + unset MAC warning.
+        let mut unset_backup = stock_image();
+        unset_backup[crate::da::BT_MAC_OFFSET..crate::da::BT_MAC_OFFSET + BT_MAC_LEN]
+            .copy_from_slice(&UNSET_BT_MAC);
+        let fake_no492 = Rc::new(RefCell::new(
+            FakeDa::in_firmware(&unset_backup).without_pmtk492(),
+        ));
+        let mut req_no492 = request(&unset_backup, &vendor_body, &da, digest, false);
+        req_no492.assume_brom = false;
+        req_no492.vendor = Some(vendor);
+        let mut warnings2 = Vec::new();
+        let mut method_no492 = None;
+        flash_with_timings(
+            SharedDa(fake_no492.clone()),
+            &req_no492,
+            PmtkTimings::fast(),
+            &mut |event| match event {
+                Event::Warning(w) => warnings2.push(w),
+                Event::MacProtection(m) => method_no492 = Some(m),
+                _ => {}
+            },
+        )
+        .expect("pmtk492 failure fallback succeeds");
+        assert_eq!(
+            method_no492,
+            Some(MacProtectionMethod::TransplantedFromBackup { mac: UNSET_BT_MAC })
+        );
+        assert!(
+            warnings2.iter().any(|w| w.contains("FF:FF:FF:FF:FF:FF")),
+            "expected unset MAC warning, got {warnings2:?}"
         );
     }
 }

@@ -309,6 +309,72 @@ impl<T: Transport> MtkBootRom<T> {
         Ok(crate::protocol::frame::reverse_words32(&raw))
     }
 
+    /// `0xA1` WRITE16: write `data` (in memory byte order) starting at `address`.
+    ///
+    /// The payload is pair-swapped into wire order and sent in [`WRITE_CHUNK`]-byte
+    /// chunks. Each chunk is verified against its `N - 1` echo bytes (`AGENTS.md` §4.2),
+    /// and the final trailing echo byte is drained at the end.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::State`] when `data` is empty or has an odd byte length,
+    /// [`Error::Framing`] when the BootROM echo disagrees, or
+    /// [`Error::Timeout`] / [`Error::Io`] on transport failure.
+    pub fn write16(&mut self, address: u32, data: &[u8]) -> Result<()> {
+        if data.is_empty() {
+            return Err(Error::State(String::from(
+                "0xA1 write16 payload must not be empty",
+            )));
+        }
+        if !data.len().is_multiple_of(2) {
+            return Err(Error::State(format!(
+                "opcode 0x{OPCODE_WRITE16:02X} counts 2-byte units; {} is not a multiple",
+                data.len()
+            )));
+        }
+        let wire = swap_pairs(data);
+        let mut pending_tail: Option<u8> = None;
+        for (index, chunk) in wire.chunks(WRITE_CHUNK).enumerate() {
+            let offset = index.saturating_mul(WRITE_CHUNK);
+            let offset_u32 = u32::try_from(offset)
+                .map_err(|_| Error::State(String::from("write16 address offset overflow")))?;
+            let chunk_addr = address
+                .checked_add(offset_u32)
+                .ok_or_else(|| Error::State(String::from("write16 address overflow")))?;
+            let frame = Frame::for_bytes(OPCODE_WRITE16, chunk_addr, chunk.len())?;
+            let mut block = frame.to_bytes().to_vec();
+            block.extend_from_slice(chunk);
+            self.transport.write_all(&block)?;
+            self.transport.flush()?;
+
+            let mut expected = Vec::with_capacity(block.len());
+            if let Some(tail) = pending_tail {
+                expected.push(tail);
+            }
+            expected.extend_from_slice(
+                block
+                    .get(..block.len().saturating_sub(1))
+                    .unwrap_or_default(),
+            );
+            pending_tail = block.last().copied();
+
+            let mut echo = vec![0u8; expected.len()];
+            self.read_exact(
+                &mut echo,
+                &format!("0x{OPCODE_WRITE16:02X} echo at 0x{chunk_addr:08X}"),
+            )?;
+            if echo != expected {
+                return Err(Error::Framing {
+                    what: format!(
+                        "BootROM echo mismatch on 0x{OPCODE_WRITE16:02X} at 0x{chunk_addr:08X}"
+                    ),
+                    offset: None,
+                });
+            }
+        }
+        self.transport.clear_input()
+    }
+
     fn read_opcode(&mut self, opcode: u8, address: u32, count: usize) -> Result<Vec<u8>> {
         let frame = Frame::for_bytes(opcode, address, count)?;
         self.send_and_check_echo(&frame)?;
@@ -523,5 +589,78 @@ mod tests {
                 .expect_err("an echoed probe byte is not the documented reply");
             assert_reports_no_position(err, *probe);
         }
+    }
+
+    #[test]
+    fn write16_swaps_16bit_pairs_checks_n_minus_1_echo_and_drains_tail() {
+        // Memory order [0xFF, 0xBF] -> wire order [0xBF, 0xFF].
+        // Frame (9B) + payload (2B) = 11 bytes sent; BootROM echoes N - 1 = 10 bytes.
+        let mut expected_wire = vec![0xA1, 0x00, 0x30, 0x40, 0x28, 0x00, 0x00, 0x00, 0x01];
+        expected_wire.extend_from_slice(&[0xBF, 0xFF]);
+        let echo = expected_wire[..expected_wire.len() - 1].to_vec();
+
+        let mut brom = MtkBootRom::new(Canned::new(echo));
+        brom.write16(0x0030_4028, &0xBFFFu16.to_le_bytes())
+            .expect("write16 succeeds on N-1 echo");
+        assert_eq!(brom.transport_mut().written, expected_wire);
+    }
+
+    #[test]
+    fn write16_rejects_empty_odd_or_mismatched_echo() {
+        let mut brom = MtkBootRom::new(Canned::new(Vec::new()));
+        assert!(matches!(
+            brom.write16(0x0010_0800, &[]),
+            Err(Error::State(_))
+        ));
+        assert!(matches!(
+            brom.write16(0x0010_0800, &[0x01, 0x02, 0x03]),
+            Err(Error::State(_))
+        ));
+
+        let mut bad_echo = vec![0xA1, 0x00, 0x10, 0x08, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00];
+        bad_echo[0] = 0x00;
+        let mut brom = MtkBootRom::new(Canned::new(bad_echo));
+        assert!(matches!(
+            brom.write16(0x0010_0800, &[0x12, 0x34]),
+            Err(Error::Framing { .. })
+        ));
+    }
+
+    #[test]
+    fn write16_multi_chunk_verifies_previous_chunk_trailing_echo() {
+        // 12 bytes (> WRITE_CHUNK = 10) splits into two frames:
+        // chunk 0 = 9B header + 10B payload (19B), chunk 1 = 9B header + 2B payload (11B).
+        // Total wire = 30B; N-1 echo = 29B. Byte index 18 is chunk 0's trailing byte,
+        // which arrives at the start of chunk 1's echo read.
+        let payload: Vec<u8> = (0u8..12).collect();
+        let wire = swap_pairs(&payload);
+        let frame0 = Frame::for_bytes(OPCODE_WRITE16, 0x0010_0800, WRITE_CHUNK).expect("frame 0");
+        let frame1 = Frame::for_bytes(
+            OPCODE_WRITE16,
+            0x0010_0800 + WRITE_CHUNK as u32,
+            payload.len() - WRITE_CHUNK,
+        )
+        .expect("frame 1");
+        let mut full_wire = Vec::new();
+        full_wire.extend_from_slice(&frame0.to_bytes());
+        full_wire.extend_from_slice(&wire[..WRITE_CHUNK]);
+        full_wire.extend_from_slice(&frame1.to_bytes());
+        full_wire.extend_from_slice(&wire[WRITE_CHUNK..]);
+        let valid_echo = full_wire[..full_wire.len() - 1].to_vec();
+
+        let mut ok_brom = MtkBootRom::new(Canned::new(valid_echo.clone()));
+        ok_brom
+            .write16(0x0010_0800, &payload)
+            .expect("valid multi-chunk echo succeeds");
+        assert_eq!(ok_brom.transport_mut().written, full_wire);
+
+        // Corrupt only byte index 18 (chunk 0's trailing byte echo).
+        let mut corrupt_echo = valid_echo;
+        corrupt_echo[18] ^= 0xFF;
+        let mut bad_brom = MtkBootRom::new(Canned::new(corrupt_echo));
+        let err = bad_brom
+            .write16(0x0010_0800, &payload)
+            .expect_err("corrupted trailing echo from chunk 0 must fail");
+        assert!(matches!(err, Error::Framing { .. }), "got {err}");
     }
 }

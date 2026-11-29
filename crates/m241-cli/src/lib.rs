@@ -282,6 +282,7 @@ pub(crate) fn run_with(
             FwCommand::Flash(options) => fw::flash(&options, session)?,
             FwCommand::ProbeDa(options) => fw::probe_da(&options, session)?,
             FwCommand::DaRestart(options) => fw::da_restart(&options, session)?,
+            FwCommand::BromRestart(options) => fw::brom_restart(&options, session)?,
         },
         Command::Log { command } => match command {
             LogCommand::Info(options) => logcmd::info(&options, session)?,
