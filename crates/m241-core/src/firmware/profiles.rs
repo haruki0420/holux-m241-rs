@@ -126,7 +126,7 @@ pub fn identify(image: &FirmwareImage) -> Result<Identification> {
     let device = image.device_type();
     let size = image.len();
     for profile in PROFILES.iter() {
-        if profile.size != size || profile.device_type != device {
+        if (size != profile.size && size != profile.body_size()) || profile.device_type != device {
             continue;
         }
         let marker = image.field(profile.version_marker, VERSION_MARKER_LEN);

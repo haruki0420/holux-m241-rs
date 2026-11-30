@@ -138,6 +138,13 @@ impl<'a> FirmwareImage<'a> {
         Some(u32::from_le_bytes(array))
     }
 
+    /// The declared firmware body length at [`FW_SIZE_OFFSET`] (`0xF4`), if present.
+    #[must_use]
+    pub fn declared_fw_size(&self) -> Option<usize> {
+        self.u32_at(FW_SIZE_OFFSET)
+            .and_then(|value| usize::try_from(value).ok())
+    }
+
     /// The offsets that still hold the **stock** GPS epoch constant.
     ///
     /// Only occurrences whose value is still [`GPS_EPOCH_UNIX`] are returned, so
@@ -187,6 +194,112 @@ impl GpsEpoch {
             other => Self::Unexpected(other),
         }
     }
+}
+
+/// Length of the little-endian IEEE CRC-32 trailer appended to distributed `.bin` files.
+pub const CRC32_TRAILER_LEN: usize = 4;
+
+/// Erased flash trailer found at the tail of hardware dumps (`FF FF FF FF`).
+pub const ERASED_TRAILER: [u8; CRC32_TRAILER_LEN] = [0xFF; CRC32_TRAILER_LEN];
+
+/// How a firmware image's trailing 4 bytes relate to its `0xF4` (`FW_SIZE_OFFSET`) declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrailerKind {
+    /// `0xF4` declares `body_len >= HEADER_SIZE`, followed by a non-FF 4-byte little-endian
+    /// IEEE CRC-32 that verified against `raw[..body_len]`. The trailer is stripped.
+    VerifiedCrc32 { body_len: usize, crc32: u32 },
+    /// `0xF4` declares `body_len >= HEADER_SIZE`, followed by `FF FF FF FF` (hardware dump).
+    /// Kept intact without stripping.
+    ErasedDump { body_len: usize },
+    /// `0xF4` equals `raw.len()` (already stripped). Kept intact without stripping.
+    AlreadyStripped,
+    /// Shorter than `HEADER_SIZE`, or `0xF4` does not match `raw.len()` or `raw.len() - 4`.
+    NoTrailerDeclaration,
+}
+
+/// A firmware image prepared for writing or inspection after trailer handling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreparedPayload<'a> {
+    /// The bytes to inspect/write (with verified CRC-32 trailer stripped, if present).
+    pub payload: &'a [u8],
+    /// How the input's trailer was classified.
+    pub trailer: TrailerKind,
+}
+
+/// Inspect a firmware image's `0xF4` declared length and trailing 4-byte IEEE CRC-32.
+///
+/// - When `0xF4` declares `body_len >= HEADER_SIZE` and `raw.len() == body_len + 4`:
+///   - If the trailing 4 bytes are `FF FF FF FF`, treats the image as a hardware dump
+///     (`TrailerKind::ErasedDump`) and returns `raw` unchanged.
+///   - Otherwise, parses the trailing 4 bytes as a little-endian IEEE CRC-32 over
+///     `raw[..body_len]`. Returns [`Error::Safety`] on mismatch, or strips the 4-byte trailer
+///     and returns `TrailerKind::VerifiedCrc32` on match.
+/// - When `0xF4 == raw.len()` (and `>= HEADER_SIZE`), returns `TrailerKind::AlreadyStripped`.
+/// - Otherwise returns `TrailerKind::NoTrailerDeclaration` with `raw` unchanged.
+///
+/// # Errors
+///
+/// [`Error::Safety`] when the trailing 4 bytes are non-`FF` after a `0xF4` body declaration and
+/// do not match the IEEE CRC-32 of the preceding bytes.
+pub fn inspect_and_strip_crc32(raw: &[u8]) -> Result<PreparedPayload<'_>> {
+    if raw.len() < HEADER_SIZE {
+        return Ok(PreparedPayload {
+            payload: raw,
+            trailer: TrailerKind::NoTrailerDeclaration,
+        });
+    }
+    let image = FirmwareImage::new(raw)?;
+    if let Some(body_len) = image.declared_fw_size() {
+        if body_len >= HEADER_SIZE && body_len.checked_add(CRC32_TRAILER_LEN) == Some(raw.len()) {
+            let (Some(body), Some(tail)) = (raw.get(..body_len), raw.get(body_len..)) else {
+                return Ok(PreparedPayload {
+                    payload: raw,
+                    trailer: TrailerKind::NoTrailerDeclaration,
+                });
+            };
+            if tail == ERASED_TRAILER {
+                return Ok(PreparedPayload {
+                    payload: raw,
+                    trailer: TrailerKind::ErasedDump { body_len },
+                });
+            }
+            let Ok(tail_arr) = <[u8; CRC32_TRAILER_LEN]>::try_from(tail) else {
+                return Ok(PreparedPayload {
+                    payload: raw,
+                    trailer: TrailerKind::NoTrailerDeclaration,
+                });
+            };
+            let expected = u32::from_le_bytes(tail_arr);
+            let actual = crate::log::kmz::crc32_ieee(body);
+            if expected != actual {
+                return Err(Error::Safety {
+                    reason: format!(
+                        "firmware trailer CRC-32 mismatch at 0x{body_len:X}: file has \
+                         0x{expected:08X} ({:02X} {:02X} {:02X} {:02X}), computed 0x{actual:08X}; \
+                         refusing corrupted or modified image",
+                        tail_arr[0], tail_arr[1], tail_arr[2], tail_arr[3]
+                    ),
+                });
+            }
+            return Ok(PreparedPayload {
+                payload: body,
+                trailer: TrailerKind::VerifiedCrc32 {
+                    body_len,
+                    crc32: actual,
+                },
+            });
+        }
+        if body_len == raw.len() {
+            return Ok(PreparedPayload {
+                payload: raw,
+                trailer: TrailerKind::AlreadyStripped,
+            });
+        }
+    }
+    Ok(PreparedPayload {
+        payload: raw,
+        trailer: TrailerKind::NoTrailerDeclaration,
+    })
 }
 
 #[cfg(test)]
@@ -269,5 +382,56 @@ mod tests {
     #[test]
     fn an_unexpected_epoch_is_kept_verbatim() {
         assert_eq!(GpsEpoch::from_constant(1), GpsEpoch::Unexpected(1));
+    }
+
+    #[test]
+    fn inspect_and_strip_crc32_handles_distribution_dump_stripped_and_corrupt_trailers() {
+        // 1. Valid distribution image with 0xF4 = body_len and little-endian CRC-32 trailer.
+        let body_len = 4096usize;
+        let mut dist = vec![0xAAu8; body_len];
+        dist[FW_SIZE_OFFSET..FW_SIZE_OFFSET + 4].copy_from_slice(&(body_len as u32).to_le_bytes());
+        let crc = crate::log::kmz::crc32_ieee(&dist);
+        dist.extend_from_slice(&crc.to_le_bytes());
+
+        let prepared = inspect_and_strip_crc32(&dist).expect("valid CRC-32 trailer");
+        assert_eq!(prepared.payload.len(), body_len);
+        assert_eq!(prepared.payload, &dist[..body_len]);
+        assert_eq!(
+            prepared.trailer,
+            TrailerKind::VerifiedCrc32 {
+                body_len,
+                crc32: crc
+            }
+        );
+
+        // 2. Single-bit flip in trailer or body must be refused immediately.
+        let mut bad_crc = dist.clone();
+        let last = bad_crc.len() - 1;
+        bad_crc[last] ^= 0x01;
+        let err = inspect_and_strip_crc32(&bad_crc).expect_err("corrupt CRC-32 must fail");
+        assert!(matches!(err, Error::Safety { .. }));
+
+        // 3. Hardware dump with 0xF4 = body_len and trailing FF FF FF FF stays intact.
+        let mut dump = vec![0x55u8; body_len];
+        dump[FW_SIZE_OFFSET..FW_SIZE_OFFSET + 4].copy_from_slice(&(body_len as u32).to_le_bytes());
+        dump.extend_from_slice(&ERASED_TRAILER);
+        let prepared_dump = inspect_and_strip_crc32(&dump).expect("erased dump trailer");
+        assert_eq!(prepared_dump.payload.len(), dump.len());
+        assert_eq!(prepared_dump.trailer, TrailerKind::ErasedDump { body_len });
+
+        // 4. Already-stripped image (0xF4 == raw.len()) stays intact.
+        let mut stripped = vec![0x33u8; body_len];
+        stripped[FW_SIZE_OFFSET..FW_SIZE_OFFSET + 4]
+            .copy_from_slice(&(body_len as u32).to_le_bytes());
+        let prepared_stripped = inspect_and_strip_crc32(&stripped).expect("already stripped");
+        assert_eq!(prepared_stripped.payload.len(), body_len);
+        assert_eq!(prepared_stripped.trailer, TrailerKind::AlreadyStripped);
+
+        // 5. Custom / synthetic image without matching 0xF4 stays intact.
+        let mut custom = vec![0xFFu8; body_len];
+        custom[0..4].copy_from_slice(&[0x18, 0xF0, 0x9F, 0xE5]);
+        let prepared_custom = inspect_and_strip_crc32(&custom).expect("no trailer declaration");
+        assert_eq!(prepared_custom.payload.len(), body_len);
+        assert_eq!(prepared_custom.trailer, TrailerKind::NoTrailerDeclaration);
     }
 }

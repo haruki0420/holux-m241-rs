@@ -24,25 +24,33 @@
 
 use m241_core::firmware::image::{
     EFFECTIVE_EPOCH_OFFSET, FW_SIZE_OFFSET, FirmwareImage, GPS_EPOCH_UNIX, GPS_EPOCH_UNIX_WNRO,
+    TrailerKind, inspect_and_strip_crc32,
 };
 use m241_core::firmware::profiles::{
     Evidence, PROFILE_V1_12, PROFILE_V1_13, VERSION_MARKER_LEN, identify,
 };
-use m241_core::firmware::{self, sha256_hex};
+use m241_core::firmware::{self, crc32_ieee, sha256_hex};
 use m241_core::protocol::brom::{BASE_ADDR_FIRMWARE, DEFAULT_BOOTROM_BAUD, DUMP_CHUNK, MtkBootRom};
-use m241_core::protocol::pmtk::{NMEA_BAUD, PmtkClient, StreamState};
+use m241_core::protocol::pmtk::{NMEA_BAUD, PmtkClient, StreamState, UNSET_BT_MAC, format_bt_mac};
 use m241_core::protocol::port::Transport;
 use m241_core::{Error, FirmwareProfile, PatchPlan, Result};
 use m241_flash::da::{
     Confirmation, DaDigest, DaLoadId, DaLoader, DownloadAgent, FLASH_WRITE_START, PROBE_ADDRESSES,
-    PROBE_PAGE_SIZE, PendingWrite, ReadBackPolicy, UnverifiedImage, UnverifiedWritePlan, VECTOR,
-    VENDOR_PER_UNIT_DATA_BYTES, VendorImage, WritePlan, WriteReport, accept_unverified_image,
-    accept_vendor_image, check_da_image_against, check_layout, check_physical_image,
-    read_candidates, write_plan, write_plan_unverified, write_plan_vendor,
+    PROBE_PAGE_SIZE, PendingWrite, ReadBackPolicy, TransplantedVendorImage, UnverifiedImage,
+    UnverifiedWritePlan, VECTOR, VENDOR_PER_UNIT_DATA_BYTES, VendorImage, WritePlan, WriteReport,
+    accept_unverified_image, accept_vendor_image, check_da_image_against, check_layout,
+    check_physical_image, read_bt_mac_from_image, read_candidates, write_plan,
+    write_plan_unverified, write_plan_vendor,
+};
+use m241_flash::flow::{
+    MacProtectionMethod, PmtkTimings, VendorMacResolution, enter_bootrom_for_vendor,
+    restore_bt_mac_after_restart,
 };
 
 use crate::Session;
-use crate::cli::{DaRestartOptions, DumpOptions, FlashOptions, PatchOptions, ProbeDaOptions};
+use crate::cli::{
+    BromRestartOptions, DaRestartOptions, DumpOptions, FlashOptions, PatchOptions, ProbeDaOptions,
+};
 use crate::fileio;
 use crate::link::{self, Opened};
 use crate::output::Console;
@@ -103,6 +111,7 @@ pub fn dump(options: &DumpOptions, session: Session<'_>) -> Result<()> {
     fileio::ensure_free(&options.output, options.force)?;
 
     let port = link::resolve(session.links, &options.port)?;
+    link::ensure_wired_firmware_port(session.links, &port)?;
     session
         .console
         .note(&format!("reading {} bytes from {port}", options.length));
@@ -379,7 +388,8 @@ struct PatchReport {
 /// * [`Error::Io`] when a file cannot be read or written.
 pub fn patch(options: &PatchOptions, session: Session<'_>) -> Result<()> {
     let bytes = fileio::read(&options.source)?;
-    let report = plan_patch(&bytes)?;
+    let prepared = inspect_and_strip_crc32(&bytes)?;
+    let report = plan_patch(prepared.payload)?;
 
     if !report.plan.changes_anything() {
         // `docs/reference/02-cli.md` lists an already-patched image among the
@@ -419,13 +429,18 @@ pub fn patch(options: &PatchOptions, session: Session<'_>) -> Result<()> {
     };
     fileio::ensure_distinct(&options.source, output)?;
 
-    let patched = report.plan.apply(&bytes)?;
+    let mut patched = report.plan.apply(prepared.payload)?;
+    if matches!(prepared.trailer, TrailerKind::VerifiedCrc32 { .. }) {
+        let crc = crc32_ieee(&patched);
+        patched.extend_from_slice(&crc.to_le_bytes());
+    }
     fileio::write(output, &patched)?;
 
     // Read the result back through the same parser the rest of the tool uses,
     // so "the patch applied" means the file on disk, not the buffer in memory.
     let written = fileio::read(output)?;
-    let image = FirmwareImage::new(&written)?;
+    let written_prepared = inspect_and_strip_crc32(&written)?;
+    let image = FirmwareImage::new(written_prepared.payload)?;
     if !image.is_patched() {
         return Err(Error::Firmware {
             message: format!(
@@ -642,6 +657,15 @@ impl PlannedFlash<'_> {
     }
 }
 
+fn pmtk_timings(session: Session<'_>) -> PmtkTimings {
+    PmtkTimings {
+        reply_timeout: session.timings.reply,
+        stream_window: session.timings.stream,
+        entry_timing: session.timings.entry,
+        reentry_settle: BOOTROM_REENTRY_SETTLE,
+    }
+}
+
 pub fn flash(options: &FlashOptions, session: Session<'_>) -> Result<()> {
     let backup = fileio::read(&options.backup)?;
     let image = fileio::read(&options.image)?;
@@ -649,10 +673,11 @@ pub fn flash(options: &FlashOptions, session: Session<'_>) -> Result<()> {
     // Physical flash bounds always apply first (non-empty, even, <= 512 KiB).
     check_physical_image(&image)?;
 
-    let planned = if options.allow_unverified {
+    let (planned, payload_for_write): (PlannedFlash<'_>, Vec<u8>) = if options.allow_unverified {
         let token = accept_unverified_image(&image)?;
         let plan = write_plan_unverified(Some(&backup), &token);
-        PlannedFlash::Unverified { plan, token }
+        let payload = token.image().to_vec();
+        (PlannedFlash::Unverified { plan, token }, payload)
     } else {
         // Identify the image; it decides the profile a plan is made against.
         // The backup is verified structurally against its own profile when
@@ -664,25 +689,40 @@ pub fn flash(options: &FlashOptions, session: Session<'_>) -> Result<()> {
         // fails that diff by design, so it reaches the separate fixed-SHA gate
         // only when `--allow-vendor` is set. The strict `check_image` never
         // grows a digest branch.
-        let strict_plan = write_plan(profile, &backup, &image);
-        let (plan, vendor) = match strict_plan {
-            Ok(plan) => (plan, None),
+        let strict_plan = match inspect_and_strip_crc32(&image) {
+            Ok(prepared) => {
+                write_plan(profile, &backup, prepared.payload).map(|plan| (plan, prepared.payload))
+            }
+            Err(crc_err) => Err(crc_err),
+        };
+        match strict_plan {
+            Ok((plan, payload)) => (
+                PlannedFlash::Profile { plan, vendor: None },
+                payload.to_vec(),
+            ),
             Err(strict_err) => {
                 if !options.allow_vendor {
                     return Err(strict_err);
                 }
                 let token = accept_vendor_image(profile, &image)?;
                 let plan = write_plan_vendor(profile, &backup, token)?;
-                (plan, Some(token))
+                let payload = token.image().to_vec();
+                (
+                    PlannedFlash::Profile {
+                        plan,
+                        vendor: Some(token),
+                    },
+                    payload,
+                )
             }
-        };
-        PlannedFlash::Profile { plan, vendor }
+        }
     };
 
     if options.dry_run {
         match &planned {
             PlannedFlash::Profile { plan, .. } => {
                 print_write_plan(options, session.console, plan, None)?;
+                warn_vendor_bt_mac_preflight(session.console, plan, &backup, options.assume_brom);
             }
             PlannedFlash::Unverified { plan, .. } => {
                 print_unverified_write_plan(options, session.console, plan)?;
@@ -697,12 +737,15 @@ pub fn flash(options: &FlashOptions, session: Session<'_>) -> Result<()> {
     // warnings, then the layout and the files the write needs.
     let confirmation = Confirmation::of_command_line(options.yes)?;
     match &planned {
-        PlannedFlash::Profile { plan, .. } => warn_vendor_write(session.console, plan),
+        PlannedFlash::Profile { plan, .. } => {
+            warn_vendor_write(session.console, plan);
+            warn_vendor_bt_mac_preflight(session.console, plan, &backup, options.assume_brom);
+        }
         PlannedFlash::Unverified { plan, .. } => warn_unverified_write(session.console, plan),
     }
     check_layout()?;
     check_physical_image(&backup)?;
-    if options.recover && image != backup {
+    if options.recover && payload_for_write.as_slice() != backup.as_slice() {
         return Err(Error::Safety {
             reason: String::from(
                 "--recover writes the backup itself back over a unit a failed write left \
@@ -732,13 +775,32 @@ pub fn flash(options: &FlashOptions, session: Session<'_>) -> Result<()> {
     // The port is opened only after every refusal above, so a dry run, a
     // missing confirmation and a bad file never touch a cable.
     let port = link::resolve(session.links, &options.port)?;
+    link::ensure_wired_firmware_port(session.links, &port)?;
     session.console.note(&format!(
         "writing {} bytes to {port}; the backup at {} is not modified",
         planned.write_length(),
         options.backup.display()
     ));
 
-    let transport = enter_bootrom(options.assume_brom, session, &port)?;
+    let (vendor, unverified) = match &planned {
+        PlannedFlash::Profile { vendor, .. } => (*vendor, None),
+        PlannedFlash::Unverified { token, .. } => (None, Some(token.clone())),
+    };
+
+    let (transport, vendor_mac) = if let Some(vendor_token) = vendor {
+        let opened = session.links.open(&port, NMEA_BAUD)?;
+        let (transport, resolution) = enter_bootrom_for_vendor(
+            opened,
+            options.assume_brom,
+            &backup,
+            vendor_token,
+            pmtk_timings(session),
+            &mut |msg| session.console.warn(msg),
+        )?;
+        (transport, Some(resolution))
+    } else {
+        (enter_bootrom(options.assume_brom, session, &port)?, None)
+    };
     let mut rom = MtkBootRom::new(transport);
     rom.sync()?;
     if options.recover {
@@ -771,18 +833,19 @@ pub fn flash(options: &FlashOptions, session: Session<'_>) -> Result<()> {
     ));
 
     let read_back_policy = planned.read_back_policy();
-    let (vendor, unverified) = match &planned {
-        PlannedFlash::Profile { vendor, .. } => (*vendor, None),
-        PlannedFlash::Unverified { token, .. } => (None, Some(token.clone())),
+    let transplanted_ref = match &vendor_mac {
+        Some(VendorMacResolution::BackupTransplanted { transplanted }) => Some(transplanted),
+        _ => None,
     };
 
     let mut da_session = DownloadAgent::new(rom.into_transport());
     let attempt = WriteAttempt {
         confirmation,
         backup: &backup,
-        image: &image,
+        image: &payload_for_write,
         da: &da,
         vendor,
+        transplanted: transplanted_ref,
         unverified,
     };
     let (pending, da_session) = match attempt.write(&mut da_session) {
@@ -793,24 +856,65 @@ pub fn flash(options: &FlashOptions, session: Session<'_>) -> Result<()> {
         "every packet was acknowledged; restarting the unit and reading the written range back",
     );
 
-    let report = match pending.verify_written_with_policy(
+    let expected_written = match transplanted_ref {
+        Some(transplanted) => transplanted.image(),
+        None => payload_for_write.as_slice(),
+    };
+
+    let (report, transport) = match pending.verify_written_with_policy_returning_transport(
         da_session,
-        &image,
+        expected_written,
         FLASH_WRITE_START,
         |transport| reenter_bootrom(transport, session, Reentry::ReadBack),
         read_back_policy,
     ) {
-        Ok(report) => report,
+        Ok(ok) => ok,
         Err(err) => {
             note_write_failure(session.console, &options.backup);
             return Err(err);
         }
     };
 
-    match &planned {
-        PlannedFlash::Profile { plan, .. } => {
-            print_write_report(options, session.console, &port, plan, &report)
+    if !report.restarted {
+        session.console.warn(
+            "warning: フラッシュ書き込みと読み戻し照合は成功しましたが、BootROM 0xA1 ソフト再起動\
+             に失敗しました。本体は BootROM 待機状態のため、`m241 fw brom-restart` または電池抜き\
+             挿しで再起動してください。",
+        );
+    }
+
+    let mac_protection = match vendor_mac {
+        Some(VendorMacResolution::PmtkSaved { mac }) => {
+            if report.restarted {
+                restore_bt_mac_after_restart(transport, mac, pmtk_timings(session), &mut |msg| {
+                    session.console.warn(msg)
+                })
+            } else {
+                session.console.warn(&format!(
+                    "warning: BootROM 0xA1 ソフト再起動に失敗したため、退避済み Bluetooth MAC \
+                     ({}) の $PMTK392 復元を実行できませんでした。",
+                    format_bt_mac(mac)
+                ));
+                MacProtectionMethod::PmtkRestoreFailed { mac }
+            }
         }
+        Some(VendorMacResolution::BackupTransplanted { transplanted }) => {
+            MacProtectionMethod::TransplantedFromBackup {
+                mac: transplanted.mac(),
+            }
+        }
+        None => MacProtectionMethod::NotApplicable,
+    };
+
+    match &planned {
+        PlannedFlash::Profile { plan, .. } => print_write_report(
+            options,
+            session.console,
+            &port,
+            plan,
+            &report,
+            mac_protection,
+        ),
         PlannedFlash::Unverified { plan, .. } => {
             print_unverified_write_report(options, session.console, &port, plan, &report)
         }
@@ -868,13 +972,21 @@ struct WriteAttempt<'a> {
     image: &'a [u8],
     da: &'a [u8],
     vendor: Option<VendorImage<'a>>,
+    transplanted: Option<&'a TransplantedVendorImage>,
     unverified: Option<UnverifiedImage<'a>>,
 }
 
 impl WriteAttempt<'_> {
     /// Run one DA write: the strict backup-diff, vendor, or unverified path.
     fn write<T: Transport>(&self, da: &mut DownloadAgent<T>) -> Result<PendingWrite> {
-        if let Some(token) = self.vendor {
+        if let Some(transplanted) = self.transplanted {
+            da.write_vendor_with_mac_transplant_with_progress(
+                self.confirmation,
+                self.backup,
+                transplanted,
+                &mut |_, _| {},
+            )
+        } else if let Some(token) = self.vendor {
             da.write_vendor(self.confirmation, self.backup, token)
         } else if let Some(unverified) = &self.unverified {
             da.write_unverified(self.confirmation, unverified)
@@ -1133,10 +1245,9 @@ fn reenter_bootrom<T: Transport>(transport: T, session: Session<'_>, why: Reentr
 
 /// How long the unit is given after `0xD9` before the first BootROM probe.
 ///
-/// A conservative settle, not a measured value: ⚠️ 未検証 on hardware because the
-/// write path has not run on a unit. The probe's stream window and the
-/// read-back's own timeout are what fail the command if this is too short.
-const BOOTROM_REENTRY_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+/// Shared with `m241-flash` (`m241_flash::flow::REENTRY_SETTLE`, 1500 ms) so
+/// CLI and GUI wait the same settle window before probing NMEA / `$PMTK180`.
+const BOOTROM_REENTRY_SETTLE: std::time::Duration = m241_flash::flow::REENTRY_SETTLE;
 
 /// Say what a failed write left behind, without claiming it wrote nothing.
 ///
@@ -1159,6 +1270,36 @@ fn note_write_failure(console: &dyn Console, backup: &std::path::Path) {
 /// V1.13 image is the stock, unpatched release: it overwrites the unit's 14
 /// per-unit bytes and leaves the WNRO fix off (epoch `315964800`, marker
 /// `V1.13`), so dates are 7168 days behind until the image is patched.
+fn warn_vendor_bt_mac_preflight(
+    console: &dyn Console,
+    plan: &WritePlan,
+    backup: &[u8],
+    assume_brom: bool,
+) {
+    if !plan.vendor {
+        return;
+    }
+    let backup_mac = read_bt_mac_from_image(backup);
+    if backup_mac == Some(UNSET_BT_MAC) {
+        console.warn(
+            "warning: バックアップ内の Bluetooth MAC (0xF8..0xFD) が FF:FF:FF:FF:FF:FF です。",
+        );
+    }
+    if assume_brom {
+        console.warn(
+            "warning: --assume-brom 指定時は NMEA $PMTK492 退避を行わず、公式 SHA-256 検証後に\
+             バックアップの 0xF8..0xFD を移植します（フォールバック経路）。",
+        );
+        if backup_mac == Some(UNSET_BT_MAC) {
+            console.warn(
+                "warning: 非 FF の Bluetooth MAC を保護できない経路（--assume-brom かつ \
+                 バックアップ MAC が FF:FF:FF:FF:FF:FF）のため、本体の Bluetooth MAC が\
+                 未設定値で上書きされます。",
+            );
+        }
+    }
+}
+
 fn warn_vendor_write(console: &dyn Console, plan: &WritePlan) {
     if !plan.vendor {
         return;
@@ -1220,7 +1361,24 @@ fn print_write_report(
     port: &str,
     plan: &WritePlan,
     report: &WriteReport,
+    mac_protection: MacProtectionMethod,
 ) -> Result<()> {
+    let (bt_mac_method_str, bt_mac_str): (&'static str, Option<String>) = match mac_protection {
+        MacProtectionMethod::NotApplicable => ("not_applicable", None),
+        MacProtectionMethod::PmtkRestored { mac } => ("pmtk_restored", Some(format_bt_mac(mac))),
+        MacProtectionMethod::TransplantedFromBackup { mac } => {
+            ("backup_transplanted", Some(format_bt_mac(mac)))
+        }
+        MacProtectionMethod::PmtkRestoreFailed { mac } => {
+            ("pmtk_restore_failed", Some(format_bt_mac(mac)))
+        }
+    };
+    let next_step = if report.restarted {
+        "the unit soft-restarted into firmware via BootROM 0xA1; no battery removal is required"
+    } else {
+        "BootROM 0xA1 soft restart did not complete; run `m241 fw brom-restart` or remove the \
+         battery for about ten seconds, put it back, and switch the unit on"
+    };
     if options.json {
         return console.json(&serde_json::json!({
             "dry_run": false,
@@ -1239,7 +1397,10 @@ fn print_write_report(
             "restored_per_unit_bytes": report.restored_per_unit_bytes,
             "verified_matches_image": true,
             "flash_write": true,
-            "power_cycle_required": true,
+            "restarted": report.restarted,
+            "power_cycle_required": !report.restarted,
+            "bt_mac_method": bt_mac_method_str,
+            "bt_mac": bt_mac_str,
         }));
     }
     console.result(&format!("{:<12}: {port}", "port"));
@@ -1263,6 +1424,9 @@ fn print_write_report(
             "{:<12}: no (the vendor {} image is unpatched; dates are 7168 days behind)",
             "wnro patch", plan.profile.name
         ));
+        if let Some(mac) = bt_mac_str.as_deref() {
+            console.result(&format!("{:<12}: {bt_mac_method_str} ({mac})", "bt mac"));
+        }
     }
     console.result(&format!("{:<12}: 0x{:08X}", "start", report.start));
     console.result(&format!("{:<12}: {}", "length", report.length));
@@ -1279,10 +1443,15 @@ fn print_write_report(
     }
     console.result(&format!("{:<12}: yes", "flash write"));
     console.result(&format!(
-        "{:<12}: remove the battery for about ten seconds, put it back, and switch the unit on; \
-         the read-back left it in the BootROM",
-        "next"
+        "{:<12}: {}",
+        "restarted",
+        if report.restarted {
+            "yes (BootROM 0xA1)"
+        } else {
+            "no"
+        }
     ));
+    console.result(&format!("{:<12}: {next_step}", "next"));
     Ok(())
 }
 
@@ -1294,6 +1463,12 @@ fn print_unverified_write_report(
     plan: &UnverifiedWritePlan,
     report: &WriteReport,
 ) -> Result<()> {
+    let next_step = if report.restarted {
+        "the unit soft-restarted into firmware via BootROM 0xA1; no battery removal is required"
+    } else {
+        "BootROM 0xA1 soft restart did not complete; run `m241 fw brom-restart` or remove the \
+         battery for about ten seconds, put it back, and switch the unit on"
+    };
     if options.json {
         return console.json(&serde_json::json!({
             "dry_run": false,
@@ -1312,7 +1487,8 @@ fn print_unverified_write_report(
             "restored_per_unit_bytes": report.restored_per_unit_bytes,
             "verified_matches_image": true,
             "flash_write": true,
-            "power_cycle_required": true,
+            "restarted": report.restarted,
+            "power_cycle_required": !report.restarted,
         }));
     }
     console.result(&format!("{:<12}: {port}", "port"));
@@ -1348,10 +1524,15 @@ fn print_unverified_write_report(
     }
     console.result(&format!("{:<12}: yes", "flash write"));
     console.result(&format!(
-        "{:<12}: remove the battery for about ten seconds, put it back, and switch the unit on; \
-         the read-back left it in the BootROM",
-        "next"
+        "{:<12}: {}",
+        "restarted",
+        if report.restarted {
+            "yes (BootROM 0xA1)"
+        } else {
+            "no"
+        }
     ));
+    console.result(&format!("{:<12}: {next_step}", "next"));
     Ok(())
 }
 
@@ -1777,6 +1958,7 @@ pub fn base_verdict(pages: &[ProbeCandidate]) -> Result<BaseVerdict> {
 /// * [`Error::Io`] when the byte cannot be written.
 pub fn da_restart(options: &DaRestartOptions, session: Session<'_>) -> Result<()> {
     let port = link::resolve(session.links, &options.port)?;
+    link::ensure_wired_firmware_port(session.links, &port)?;
     let transport = session.links.open(&port, DEFAULT_BOOTROM_BAUD)?;
     let mut da = DownloadAgent::new(transport);
     session
@@ -1787,6 +1969,45 @@ pub fn da_restart(options: &DaRestartOptions, session: Session<'_>) -> Result<()
         "DA restart sent; no flash was written. 0xD9 has no reply, so the restart cannot be \
          confirmed from this command: run `m241 fw dump` to check the unit answers.",
     );
+    Ok(())
+}
+
+/// `m241 fw brom-restart`: soft-restart from BootROM into firmware via `0xA1` WRITE16.
+///
+/// Writes no flash and touches no DTR/RTS lines. Enters BootROM (via `$PMTK180` or
+/// `--assume-brom`), syncs, and sends the three `FUN_00101920` register writes.
+///
+/// # Errors
+///
+/// * [`Error::Safety`] when `port` is a Bluetooth SPP port or BootROM entry refuses.
+/// * [`Error::Port`] / [`Error::Timeout`] / [`Error::Framing`] / [`Error::Io`] on
+///   transport or sync/echo failure.
+pub fn brom_restart(options: &BromRestartOptions, session: Session<'_>) -> Result<()> {
+    let port = link::resolve(session.links, &options.port)?;
+    link::ensure_wired_firmware_port(session.links, &port)?;
+    session.console.note(&format!(
+        "entering BootROM on {port} and sending 0xA1 soft restart (writes no flash)"
+    ));
+    let transport = enter_bootrom(options.assume_brom, session, &port)?;
+    let mut rom = MtkBootRom::new(transport);
+    rom.sync()?;
+    m241_flash::da::brom_restart(&mut rom)?;
+    if options.json {
+        return session.console.json(&serde_json::json!({
+            "port": port,
+            "method": "bootrom_0xa1",
+            "restarted": true,
+            "flash_write": false,
+        }));
+    }
+    session.console.result(&format!("{:<12}: {port}", "port"));
+    session
+        .console
+        .result(&format!("{:<12}: BootROM 0xA1 soft restart", "method"));
+    session.console.result(&format!("{:<12}: yes", "restarted"));
+    session
+        .console
+        .result(&format!("{:<12}: no", "flash write"));
     Ok(())
 }
 
@@ -1821,6 +2042,7 @@ pub fn probe_da(options: &ProbeDaOptions, session: Session<'_>) -> Result<()> {
     check_da_image_against(&da, da_digest())?;
 
     let port = link::resolve(session.links, &options.port)?;
+    link::ensure_wired_firmware_port(session.links, &port)?;
     session.console.note(&format!(
         "loading the DA into RAM on {port} (this writes no flash), then reading {} bytes at \
          0x{:08X} and 0x{:08X}",
@@ -2526,6 +2748,7 @@ mod tests {
                 Ok(vec![crate::link::PortEntry {
                     name: String::from("SIM0"),
                     cable: Some(crate::link::Cable::Cp210x),
+                    kind: m241_core::protocol::port::PortKind::Usb,
                     likely: true,
                     description: None,
                 }])
@@ -4434,8 +4657,8 @@ mod tests {
             assert!(chip.restarted(), "the read-back sent 0xD9");
             assert_eq!(
                 chip.mode(),
-                m241_flash::simulator::Mode::BootRom,
-                "the NMEA probe and $PMTK180 moved the chip back to the BootROM"
+                m241_flash::simulator::Mode::Firmware,
+                "post-read-back BootROM 0xA1 soft restart moved the chip back to Firmware"
             );
             assert!(
                 chip.pmtk180(),
@@ -4486,8 +4709,12 @@ mod tests {
             "success is the read-back, not the write: {stdout}"
         );
         assert!(
-            stdout.contains("remove the battery for about ten seconds"),
-            "the unit is left in the BootROM; the success output must say to power-cycle: {stdout}"
+            stdout.contains("restarted   : yes (BootROM 0xA1)"),
+            "the report records the 0xA1 soft restart: {stdout}"
+        );
+        assert!(
+            stdout.contains("no battery removal is required"),
+            "the unit soft-restarted into firmware; no battery removal needed: {stdout}"
         );
         assert!(stdout.contains("flash write : yes"), "got {stdout}");
         let stderr = console.stderr();
@@ -4615,6 +4842,7 @@ mod tests {
             packets: plan.packets,
             verified: FLASH_WRITE_LENGTH,
             restored_per_unit_bytes: 0,
+            restarted: true,
         };
         let console = RecordingConsole::default();
         let options = FlashOptions {
@@ -4630,7 +4858,15 @@ mod tests {
             port: String::from("auto"),
             json: true,
         };
-        print_write_report(&options, &console, "SIM0", &plan, &report).expect("json");
+        print_write_report(
+            &options,
+            &console,
+            "SIM0",
+            &plan,
+            &report,
+            MacProtectionMethod::NotApplicable,
+        )
+        .expect("json");
         let document: serde_json::Value =
             serde_json::from_str(&console.stdout()).expect("one JSON object");
         assert_eq!(document["dry_run"], false);
@@ -4640,7 +4876,8 @@ mod tests {
         assert_eq!(document["verified"], 406_620);
         assert_eq!(document["verified_matches_image"], true);
         assert_eq!(document["flash_write"], true);
-        assert_eq!(document["power_cycle_required"], true);
+        assert_eq!(document["restarted"], true);
+        assert_eq!(document["power_cycle_required"], false);
         assert_eq!(document["port"], "SIM0");
     }
 
@@ -4978,6 +5215,273 @@ mod tests {
             ),
             "the result says what happened and what cannot be confirmed: {}",
             console.stdout()
+        );
+    }
+
+    #[test]
+    fn brom_restart_transitions_fake_da_to_firmware_and_touches_no_flash() {
+        let backup = flash_image(&PROFILE_V1_13, false);
+        let chip = m241_flash::FakeDa::with_firmware(&backup);
+        let links = da_write::DaWritePorts::new(chip);
+        let chip = links.chip();
+        let before = chip.borrow().memory().to_vec();
+        let console = RecordingConsole::default();
+        let session = Session::new(&links, &console, &AutoConfirm).with_timings(Timings::fast());
+        let options = BromRestartOptions {
+            port: String::from("auto"),
+            assume_brom: true,
+            json: true,
+        };
+
+        brom_restart(&options, session).expect("brom-restart succeeds");
+
+        let chip = chip.borrow();
+        assert_eq!(chip.mode(), m241_flash::simulator::Mode::Firmware);
+        assert!(chip.recorded_ranges().is_empty(), "no 0xD3 range");
+        assert!(chip.packets().is_empty(), "no 0xD5 packets");
+        assert!(!chip.restarted(), "no 0xD9 DA restart");
+        assert!(chip.control_lines().is_empty(), "never touches DTR/RTS");
+        assert_eq!(chip.memory(), before.as_slice(), "flash unchanged");
+        let doc: serde_json::Value =
+            serde_json::from_str(&console.stdout()).expect("valid JSON output");
+        assert_eq!(doc["method"], "bootrom_0xa1");
+        assert_eq!(doc["restarted"], true);
+        assert_eq!(doc["flash_write"], false);
+    }
+
+    #[test]
+    fn flash_succeeds_with_fallback_warning_when_post_read_back_brom_restart_fails() {
+        let scratch = crate::testing::Scratch::new("flash-brom-restart-fail");
+        let backup = flash_image(&PROFILE_V1_13, false);
+        let image = flash_image(&PROFILE_V1_13, true);
+        let case = flash_case(&scratch, &image, &backup);
+        let chip = m241_flash::FakeDa::with_firmware(&backup).failing_brom_restart();
+        let links = da_write::DaWritePorts::new(chip);
+        let console = RecordingConsole::default();
+        let session = Session::new(&links, &console, &AutoConfirm).with_timings(Timings::fast());
+        let mut options = flash_options(&case);
+        options.dry_run = false;
+        options.yes = true;
+        options.da = Some(da_file(scratch.path()));
+        options.json = true;
+
+        flash(&options, session).expect("write + read-back still succeed when 0xA1 fails");
+        let doc: serde_json::Value =
+            serde_json::from_str(&console.stdout()).expect("valid JSON output");
+        assert_eq!(doc["flash_write"], true);
+        assert_eq!(doc["restarted"], false);
+        assert_eq!(doc["power_cycle_required"], true);
+        assert!(
+            console.stderr().contains("m241 fw brom-restart"),
+            "fallback guidance names brom-restart: {}",
+            console.stderr()
+        );
+    }
+
+    #[test]
+    fn patch_and_flash_strip_valid_crc32_and_reject_corrupt_crc32() {
+        let scratch = crate::testing::Scratch::new("crc32-patch-flash");
+        let body_len = PROFILE_V1_13.body_size();
+        let mut stock_bin = flash_image(&PROFILE_V1_13, false);
+        stock_bin[FW_SIZE_OFFSET..FW_SIZE_OFFSET + 4]
+            .copy_from_slice(&(body_len as u32).to_le_bytes());
+        let stock_crc = crc32_ieee(&stock_bin[..body_len]);
+        stock_bin[body_len..].copy_from_slice(&stock_crc.to_le_bytes());
+
+        let mut backup = stock_bin.clone();
+        backup[body_len..].fill(0xFF);
+
+        let stock_path = scratch.join("stock.bin");
+        let patched_path = scratch.join("patched.bin");
+        let backup_path = scratch.join("backup.bin");
+        fileio::write(&stock_path, &stock_bin).expect("write stock");
+        fileio::write(&backup_path, &backup).expect("write backup");
+
+        let console = RecordingConsole::default();
+        let empty = FakePorts::empty();
+        patch(
+            &PatchOptions {
+                source: stock_path.clone(),
+                output: Some(patched_path.clone()),
+                dry_run: false,
+                json: false,
+            },
+            Session::new(&empty, &console, &AutoConfirm),
+        )
+        .expect("patch succeeds on CRC-32 .bin");
+
+        let patched_bytes = fileio::read(&patched_path).expect("read patched");
+        let inspected = inspect_and_strip_crc32(&patched_bytes).expect("re-appended CRC-32 valid");
+        assert_eq!(inspected.payload.len(), body_len);
+        assert!(matches!(
+            inspected.trailer,
+            TrailerKind::VerifiedCrc32 { .. }
+        ));
+
+        let mut corrupt = patched_bytes.clone();
+        corrupt[body_len] ^= 0x01;
+        let corrupt_path = scratch.join("corrupt.bin");
+        fileio::write(&corrupt_path, &corrupt).expect("write corrupt");
+        let err = patch(
+            &PatchOptions {
+                source: corrupt_path.clone(),
+                output: Some(scratch.join("out.bin")),
+                dry_run: false,
+                json: false,
+            },
+            Session::new(&empty, &console, &AutoConfirm),
+        )
+        .expect_err("corrupt CRC-32 rejected by patch");
+        assert!(matches!(err, Error::Safety { .. }), "got {err}");
+
+        let chip = m241_flash::FakeDa::with_firmware(&backup);
+        let links = da_write::DaWritePorts::new(chip);
+        let chip = links.chip();
+        let da_path = da_file(scratch.path());
+        let mut options = flash_options(&(patched_path, backup_path));
+        options.dry_run = false;
+        options.yes = true;
+        options.da = Some(da_path);
+        flash(
+            &options,
+            Session::new(&links, &console, &AutoConfirm).with_timings(Timings::fast()),
+        )
+        .expect("flash strips CRC-32 and writes 406616 bytes");
+        assert_eq!(
+            &chip.borrow().memory()[body_len..PROFILE_V1_13.size],
+            &[0xFF; 4],
+            "4-byte CRC-32 trailer is never flashed into flash tail"
+        );
+    }
+
+    #[test]
+    fn bluetooth_spp_port_is_refused_before_open_on_firmware_write_commands() {
+        let scratch = crate::testing::Scratch::new("bt-spp-guard");
+        let backup = flash_image(&PROFILE_V1_13, false);
+        let image = flash_image(&PROFILE_V1_13, true);
+        let case = flash_case(&scratch, &image, &backup);
+        let da_path = da_file(scratch.path());
+
+        let chip = m241_flash::FakeDa::with_firmware(&backup);
+        let links = da_write::DaWritePorts::new(chip).with_port(
+            "/dev/rfcomm0",
+            m241_core::protocol::port::PortKind::Bluetooth,
+        );
+        let console = RecordingConsole::default();
+
+        let err = brom_restart(
+            &BromRestartOptions {
+                port: String::from("/dev/rfcomm0"),
+                assume_brom: true,
+                json: false,
+            },
+            Session::new(&links, &console, &AutoConfirm),
+        )
+        .expect_err("brom-restart blocked on Bluetooth SPP");
+        assert!(matches!(err, Error::Safety { .. }), "got {err}");
+
+        let err = da_restart(
+            &DaRestartOptions {
+                port: String::from("/dev/rfcomm0"),
+            },
+            Session::new(&links, &console, &AutoConfirm),
+        )
+        .expect_err("da-restart blocked on Bluetooth SPP");
+        assert!(matches!(err, Error::Safety { .. }), "got {err}");
+
+        let mut bt_dump_opts = dump_options(&scratch.join("out.bin"));
+        bt_dump_opts.port = String::from("/dev/rfcomm0");
+        let err = dump(&bt_dump_opts, Session::new(&links, &console, &AutoConfirm))
+            .expect_err("dump blocked on Bluetooth SPP");
+        assert!(matches!(err, Error::Safety { .. }), "got {err}");
+
+        let err = probe_da(
+            &ProbeDaOptions {
+                da: da_path.clone(),
+                port: String::from("/dev/rfcomm0"),
+                yes: true,
+                assume_brom: true,
+                json: false,
+            },
+            Session::new(&links, &console, &AutoConfirm),
+        )
+        .expect_err("probe-da blocked on Bluetooth SPP");
+        assert!(matches!(err, Error::Safety { .. }), "got {err}");
+
+        let mut dry_opts = flash_options(&case);
+        dry_opts.port = String::from("/dev/rfcomm0");
+        flash(&dry_opts, Session::new(&links, &console, &AutoConfirm))
+            .expect("flash --dry-run stays allowed");
+
+        dry_opts.dry_run = false;
+        dry_opts.yes = true;
+        dry_opts.da = Some(da_path);
+        let err = flash(&dry_opts, Session::new(&links, &console, &AutoConfirm))
+            .expect_err("real flash blocked on Bluetooth SPP");
+        assert!(matches!(err, Error::Safety { .. }), "got {err}");
+        assert_eq!(links.opens(), 0, "Bluetooth port is never opened");
+    }
+
+    #[test]
+    fn bluetooth_com_port_is_refused_case_insensitively_before_open() {
+        let scratch = crate::testing::Scratch::new("bt-com-case-guard");
+        let backup = flash_image(&PROFILE_V1_13, false);
+        let image = flash_image(&PROFILE_V1_13, true);
+        let case = flash_case(&scratch, &image, &backup);
+        let da_path = da_file(scratch.path());
+
+        let chip = m241_flash::FakeDa::with_firmware(&backup);
+        let links = da_write::DaWritePorts::new(chip)
+            .with_port("COM5", m241_core::protocol::port::PortKind::Bluetooth);
+        let console = RecordingConsole::default();
+
+        let mut opts = flash_options(&case);
+        opts.port = String::from("com5");
+        opts.dry_run = false;
+        opts.yes = true;
+        opts.da = Some(da_path);
+
+        let err = flash(&opts, Session::new(&links, &console, &AutoConfirm))
+            .expect_err("lowercase com5 must match COM5 BluetoothKind");
+        assert!(matches!(err, Error::Safety { .. }), "got {err}");
+        assert_eq!(links.opens(), 0, "Bluetooth COM port is never opened");
+    }
+
+    #[test]
+    fn flash_dry_run_json_reports_differing_bytes_for_crc32_stripped_patch_against_erased_dump() {
+        let scratch = crate::testing::Scratch::new("dry-run-crc32-erased-dump");
+        let body_len = PROFILE_V1_13.body_size();
+
+        // 406,620B unit dump with 0xF4 = body_len and FF FF FF FF erased trailer.
+        let mut backup = flash_image(&PROFILE_V1_13, false);
+        backup[FW_SIZE_OFFSET..FW_SIZE_OFFSET + 4]
+            .copy_from_slice(&(body_len as u32).to_le_bytes());
+        backup[body_len..].fill(0xFF);
+
+        // 406,620B patched image carrying valid 4B CRC-32 trailer (stripped to 406,616B).
+        let mut patched = flash_image(&PROFILE_V1_13, true);
+        patched[FW_SIZE_OFFSET..FW_SIZE_OFFSET + 4]
+            .copy_from_slice(&(body_len as u32).to_le_bytes());
+        let crc = crc32_ieee(&patched[..body_len]);
+        patched[body_len..].copy_from_slice(&crc.to_le_bytes());
+
+        let case = flash_case(&scratch, &patched, &backup);
+        let console = RecordingConsole::default();
+        let links = FakePorts::empty();
+        let mut options = flash_options(&case);
+        options.json = true;
+
+        flash(&options, Session::new(&links, &console, &AutoConfirm))
+            .expect("dry-run succeeds for CRC-32 patched image vs erased dump");
+
+        let doc: serde_json::Value =
+            serde_json::from_str(&console.stdout()).expect("valid JSON output");
+        assert_eq!(doc["acceptance"], "patched backup");
+        assert_eq!(doc["write_length"], body_len);
+        assert_eq!(doc["differing_bytes"], 3);
+        assert_eq!(
+            doc["differing_offsets"],
+            serde_json::json!(["0x402F6", "0x402F7", "0x59C2C"])
         );
     }
 }

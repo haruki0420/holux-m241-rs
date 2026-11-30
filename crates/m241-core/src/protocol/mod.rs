@@ -29,4 +29,4 @@ pub mod simulator;
 pub use brom::{BASE_ADDR_DA, BASE_ADDR_FIRMWARE, MtkBootRom};
 pub use frame::{checksum_xor16, reverse_words32, swap_pairs};
 pub use pmtk::{PmtkClient, StreamState};
-pub use port::Port;
+pub use port::{Port, PortKind, is_bluetooth_port, is_bluetooth_port_name};

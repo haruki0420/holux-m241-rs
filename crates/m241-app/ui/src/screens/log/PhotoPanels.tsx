@@ -46,7 +46,7 @@ export function PhotoPanels({ log }: { log: LogController }) {
   return (
     <div className="space-y-4">
       <div className="space-y-2 rounded-lg border border-[var(--dads-border-control)] bg-[var(--dads-surface-50)] p-3 text-[12px]">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="font-bold">地図へ写真ピンを読み込む</span>
           <button
             type="button"

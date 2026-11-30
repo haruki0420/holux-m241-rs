@@ -4,7 +4,6 @@ import type { LogController } from "../../hooks/useLogDocument";
 import {
   formatCount,
   formatHeight,
-  formatLatLon,
   formatSpeed,
   formatUtcTime,
 } from "../../lib/format";
@@ -75,7 +74,7 @@ export function TrackPointsPanel({ log }: { log: LogController }) {
         ) : null}
       </div>
 
-      <div className="flex items-center justify-between text-[12px] text-[var(--dads-ink-sub)]">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--dads-ink-sub)]">
         <span className="mono">
           全 {formatCount(filtered.length)} 点（{page + 1} / {totalPages} ページ）
         </span>
@@ -107,7 +106,7 @@ export function TrackPointsPanel({ log }: { log: LogController }) {
         <p className="text-[12px] text-[var(--dads-ink-meta)]">該当する点がありません。</p>
       ) : (
         <div className="overflow-x-auto rounded-lg border border-[var(--dads-border-control)]">
-          <table className="dads-table text-[11px]">
+          <table className="dads-table dads-table-compact text-[11px]">
             <thead>
               <tr>
                 <th>#</th>
@@ -119,6 +118,11 @@ export function TrackPointsPanel({ log }: { log: LogController }) {
             <tbody>
               {slice.map((point) => {
                 const selected = point.index === log.selectedIndex;
+                const hasCoords =
+                  point.lat !== null &&
+                  point.lon !== null &&
+                  Number.isFinite(point.lat) &&
+                  Number.isFinite(point.lon);
                 return (
                   <tr
                     key={point.index}
@@ -140,11 +144,23 @@ export function TrackPointsPanel({ log }: { log: LogController }) {
                     <td className="mono whitespace-nowrap">
                       {point.utc === null ? "—" : formatUtcTime(point.utc)}
                     </td>
-                    <td className="mono whitespace-nowrap">
-                      {formatLatLon(point.lat, point.lon)}
+                    <td className="mono leading-tight">
+                      {hasCoords ? (
+                        <>
+                          <div>{(point.lat as number).toFixed(6)}</div>
+                          <div className="text-[var(--dads-ink-sub)]">
+                            {(point.lon as number).toFixed(6)}
+                          </div>
+                        </>
+                      ) : (
+                        "—"
+                      )}
                     </td>
-                    <td className="mono whitespace-nowrap text-right">
-                      {formatHeight(point.heightM)} / {formatSpeed(point.speedKmh)}
+                    <td className="mono whitespace-nowrap text-right leading-tight">
+                      <div>{formatHeight(point.heightM)}</div>
+                      <div className="text-[var(--dads-ink-sub)]">
+                        {formatSpeed(point.speedKmh)}
+                      </div>
                     </td>
                   </tr>
                 );

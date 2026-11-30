@@ -375,6 +375,72 @@ pub fn parse_log_chunk(sentence: &Sentence, address: usize) -> Result<Vec<u8>> {
     decode_hex(payload)
 }
 
+/// Length of a Bluetooth MAC address in bytes.
+pub const BT_MAC_LEN: usize = 6;
+
+/// Unconfigured / erased Bluetooth MAC sentinel (`FF:FF:FF:FF:FF:FF`).
+pub const UNSET_BT_MAC: [u8; BT_MAC_LEN] = [0xFF; BT_MAC_LEN];
+
+/// Format a 6-byte Bluetooth MAC address as `XX:XX:XX:XX:XX:XX`.
+#[must_use]
+pub fn format_bt_mac(mac: [u8; BT_MAC_LEN]) -> String {
+    format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    )
+}
+
+/// Decode two 6-hex-digit fields (`<6hex>,<6hex>`) into a 6-byte Bluetooth MAC.
+///
+/// # Errors
+///
+/// [`Error::Nmea`] when either field is missing, has the wrong length, or is not hex.
+pub fn parse_bt_mac_fields(high: &str, low: &str) -> Result<[u8; BT_MAC_LEN]> {
+    let high_trimmed = high.trim();
+    let low_trimmed = low.trim();
+    if high_trimmed.len() != 6 || low_trimmed.len() != 6 {
+        return Err(Error::Nmea {
+            message: format!(
+                "Bluetooth MAC fields must each be 6 hex digits, got {high_trimmed:?} and {low_trimmed:?}"
+            ),
+        });
+    }
+    let high_bytes = decode_hex(high_trimmed)?;
+    let low_bytes = decode_hex(low_trimmed)?;
+    let Ok([b0, b1, b2]) = <[u8; 3]>::try_from(high_bytes.as_slice()) else {
+        return Err(Error::Nmea {
+            message: String::from("Bluetooth MAC high bytes must be 3 bytes"),
+        });
+    };
+    let Ok([b3, b4, b5]) = <[u8; 3]>::try_from(low_bytes.as_slice()) else {
+        return Err(Error::Nmea {
+            message: String::from("Bluetooth MAC low bytes must be 3 bytes"),
+        });
+    };
+    Ok([b0, b1, b2, b3, b4, b5])
+}
+
+/// Decode the `$PMTK592,<6hex>,<6hex>` Bluetooth MAC reply.
+///
+/// ⚠️ 未検証 on hardware (`docs/dev/05-verification.md`).
+///
+/// # Errors
+///
+/// [`Error::Nmea`] when the sentence is not `$PMTK592` or its two 6-hex-digit fields are invalid.
+pub fn parse_bt_mac_reply(sentence: &Sentence) -> Result<[u8; BT_MAC_LEN]> {
+    if sentence.kind != "PMTK592" {
+        return Err(Error::Nmea {
+            message: format!("expected $PMTK592, got ${}", sentence.kind),
+        });
+    }
+    let (Some(high), Some(low)) = (sentence.field(0), sentence.field(1)) else {
+        return Err(Error::Nmea {
+            message: String::from("$PMTK592 is missing its two 6-hex-digit MAC fields"),
+        });
+    };
+    parse_bt_mac_fields(high, low)
+}
+
 /// The `$PMTK001` acknowledgement of one command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ack {
@@ -543,6 +609,58 @@ impl<T: Transport> PmtkClient<T> {
             "$PMTK705 identity reply",
         )?;
         parse_device_info(&parse_sentence(&reply)?)
+    }
+
+    /// Query the unit's Bluetooth MAC address via `$PMTK492*3D` → `$PMTK592`.
+    ///
+    /// ⚠️ 未検証 on hardware (`docs/dev/05-verification.md`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Timeout`] when no `$PMTK592` arrives, [`Error::Nmea`] when malformed.
+    pub fn query_bt_mac(&mut self) -> Result<[u8; BT_MAC_LEN]> {
+        let reply = self.await_reply(
+            "PMTK492",
+            "$PMTK592",
+            self.reply_timeout,
+            "$PMTK592 Bluetooth MAC reply",
+        )?;
+        parse_bt_mac_reply(&parse_sentence(&reply)?)
+    }
+
+    /// Restore the unit's Bluetooth MAC address via `$PMTK392,%02X%02X%02X,%02X%02X%02X`.
+    ///
+    /// Expects a `$PMTK001,392,3` acknowledgement.
+    /// ⚠️ 未検証 on hardware (`docs/dev/05-verification.md`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Timeout`] when no `$PMTK001,392,` arrives, [`Error::Rejected`] when
+    /// status != [`ACK_STATUS_OK`], or [`Error::Nmea`] / [`Error::Framing`] on malformed reply.
+    pub fn set_bt_mac(&mut self, mac: [u8; BT_MAC_LEN]) -> Result<()> {
+        let body = format!(
+            "PMTK392,{:02X}{:02X}{:02X},{:02X}{:02X}{:02X}",
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+        );
+        let reply = self.await_reply(
+            &body,
+            "$PMTK001,392,",
+            self.reply_timeout,
+            "$PMTK001,392 acknowledgement",
+        )?;
+        let ack = parse_ack(&parse_sentence(&reply)?)?;
+        if ack.command != 392 {
+            return Err(Error::Framing {
+                what: format!("acknowledgement was for command {}, not 392", ack.command),
+                offset: None,
+            });
+        }
+        if !ack.is_ok() {
+            return Err(Error::Rejected {
+                what: format!("$PMTK392 (status {})", ack.status),
+            });
+        }
+        Ok(())
     }
 
     /// Hand the unit over to the BootROM with `$PMTK180*3B`.
@@ -1248,5 +1366,19 @@ mod tests {
             "$PMTK182,7,800,800*22\r\n",
             "address and length are hexadecimal, no 0x"
         );
+    }
+
+    #[test]
+    fn bt_mac_pmtk_sentences_and_parser_round_trip() {
+        assert_eq!(sentence("PMTK492"), "$PMTK492*3D");
+        let reply = parse_sentence(&sentence("PMTK592,001BC1,AABBCC")).expect("valid 592");
+        let mac = parse_bt_mac_reply(&reply).expect("decode MAC");
+        assert_eq!(mac, [0x00, 0x1B, 0xC1, 0xAA, 0xBB, 0xCC]);
+        assert_eq!(format_bt_mac(mac), "00:1B:C1:AA:BB:CC");
+
+        let bad_len = parse_sentence(&sentence("PMTK592,001B,AABBCC")).expect("valid framing");
+        assert!(parse_bt_mac_reply(&bad_len).is_err());
+        let bad_hex = parse_sentence(&sentence("PMTK592,001BC1,AABBZZ")).expect("valid framing");
+        assert!(parse_bt_mac_reply(&bad_hex).is_err());
     }
 }

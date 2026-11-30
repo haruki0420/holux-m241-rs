@@ -117,7 +117,7 @@ export function SummaryPanel({
           <p className="text-[12px] text-[var(--dads-ink-meta)]">日別の記録がありません。</p>
         ) : (
           <div className="overflow-x-auto rounded-lg border border-[var(--dads-border-control)]">
-            <table className="dads-table">
+            <table className="dads-table dads-table-compact">
               <thead>
                 <tr>
                   <th>日付 (UTC)</th>
@@ -235,7 +235,7 @@ function KpiCard({ label, value }: { label: string; value: string }) {
   return (
     <div className="rounded-lg border border-[var(--dads-border-divider)] bg-[var(--dads-surface-50)] px-2.5 py-2">
       <dt className="text-[11px] font-bold text-[var(--dads-ink-sub)]">{label}</dt>
-      <dd className="mono mt-0.5 truncate text-[13px] font-bold text-[var(--dads-ink)]" title={value}>
+      <dd className="mono mt-0.5 break-words text-[12px] font-bold leading-snug text-[var(--dads-ink)]" title={value}>
         {value}
       </dd>
     </div>

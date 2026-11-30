@@ -197,7 +197,7 @@ export function GeotagScreen({
               1. 参照するトラックログ
             </div>
             {summary ? (
-              <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--dads-border-control)] bg-[var(--dads-surface-50)] px-3.5 py-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--dads-border-control)] bg-[var(--dads-surface-50)] px-3.5 py-2.5">
                 <div className="min-w-0">
                   <div className="truncate font-bold text-[var(--dads-ink)]" title={summary.source}>
                     {summary.name}
@@ -490,7 +490,7 @@ export function GeotagScreen({
               </div>
             </div>
 
-            <div className="overflow-x-auto rounded-lg border border-[var(--dads-border-control)] bg-white">
+            <div className="max-h-[50vh] overflow-auto rounded-lg border border-[var(--dads-border-control)] bg-white">
               <table className="dads-table">
                 <thead>
                   <tr>
@@ -531,7 +531,7 @@ export function GeotagScreen({
                             )}
                           </td>
                           <td>
-                            <div className="font-bold text-[var(--dads-ink)]" title={item.path}>
+                            <div className="max-w-[220px] break-all font-bold text-[var(--dads-ink)]" title={item.path}>
                               {item.name}
                             </div>
                             <div className="text-[11px] text-[var(--dads-ink-meta)]">
@@ -555,12 +555,12 @@ export function GeotagScreen({
                           </td>
                           <td>
                             {matched ? (
-                              <span className="inline-flex items-center gap-1 rounded border border-[var(--dads-success)] bg-[var(--dads-success-bg)] px-2 py-0.5 text-[12px] font-bold text-[var(--dads-success)]">
+                              <span className="inline-flex items-center gap-1 whitespace-nowrap rounded border border-[var(--dads-success)] bg-[var(--dads-success-bg)] px-2 py-0.5 text-[12px] font-bold text-[var(--dads-success)]">
                                 <CheckCircle2 size={12} strokeWidth={2.5} aria-hidden="true" />
                                 <span>書き込み対象</span>
                               </span>
                             ) : (
-                              <span className="inline-block rounded border border-[var(--dads-warning-border)] bg-[var(--dads-warning-bg)] px-2 py-0.5 text-[12px] font-bold text-[var(--dads-warning)]">
+                              <span className="inline-block max-w-[240px] break-words rounded border border-[var(--dads-warning-border)] bg-[var(--dads-warning-bg)] px-2 py-0.5 text-[12px] font-bold text-[var(--dads-warning)]">
                                 {item.skippedReason ?? "対象外"}
                               </span>
                             )}
@@ -620,7 +620,7 @@ export function GeotagScreen({
           {confirmOpen && preview && !previewStale ? (
             <DadsBanner type="info" title="書き込み内容の確認">
               <p>
-                対象フォルダ <span className="mono font-bold">{preview.directory}</span> 内の一致写真{" "}
+                対象フォルダ <span className="mono break-all font-bold">{preview.directory}</span> 内の一致写真{" "}
                 <span className="mono font-bold">{formatCount(preview.matched)} 枚</span> に GPS EXIF を書き込みます。
               </p>
               <ul className="mt-1.5 list-disc pl-5 text-[12px] text-[var(--dads-ink)]">
@@ -690,7 +690,9 @@ export function GeotagScreen({
               {applyOutcome.errors.length > 0 ? (
                 <ul className="mt-2 list-disc space-y-0.5 pl-5 text-[12px] text-[var(--dads-error)]">
                   {applyOutcome.errors.map((err, idx) => (
-                    <li key={idx}>{err}</li>
+                    <li key={idx} className="break-all">
+                      {err}
+                    </li>
                   ))}
                 </ul>
               ) : null}

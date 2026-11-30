@@ -9,10 +9,11 @@
 use std::sync::{Arc, Mutex};
 
 use m241_core::Error as CoreError;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 use crate::device::{
-    self, FwDumpOutcome, FwFlashOutcome, FwInspectDto, FwPatchOutcome, FwProbeDaOutcome,
+    self, FW_PROGRESS_EVENT, FwDumpOutcome, FwFlashOutcome, FwInspectDto, FwPatchOutcome,
+    FwProbeDaOutcome, FwRestartOutcome,
 };
 use crate::logdoc::{
     self, AppState, ExportOutcome, GeotagApplyOutcome, GeotagOptionsDto, GeotagPreviewDto,
@@ -330,14 +331,19 @@ pub async fn geotag_apply(
 /// A Japanese two-line message on port, BootROM, or file failure.
 #[tauri::command]
 pub async fn fw_dump(
+    app: AppHandle,
     port: String,
     destination: String,
     assume_brom: bool,
 ) -> Result<FwDumpOutcome, String> {
-    tauri::async_runtime::spawn_blocking(move || device::fw_dump(&port, &destination, assume_brom))
-        .await
-        .map_err(|error| blocking_failed("ファームウェア吸い出し", error))?
-        .map_err(|error| describe(&error))
+    tauri::async_runtime::spawn_blocking(move || {
+        device::fw_dump_with_progress(&port, &destination, assume_brom, |progress| {
+            let _ = app.emit(FW_PROGRESS_EVENT, &progress);
+        })
+    })
+    .await
+    .map_err(|error| blocking_failed("ファームウェア吸い出し", error))?
+    .map_err(|error| describe(&error))
 }
 
 /// Apply the WNRO patch to `input_path` and write `output_path` (offline).
@@ -397,7 +403,9 @@ pub async fn fw_probe_da(
 ///
 /// A Japanese two-line message on confirmation/safety refusal or flash/read-back failure.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn fw_flash(
+    app: AppHandle,
     port: String,
     image_path: String,
     backup_path: String,
@@ -407,7 +415,7 @@ pub async fn fw_flash(
     confirm_word: String,
 ) -> Result<FwFlashOutcome, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        device::fw_flash(
+        device::fw_flash_with_progress(
             &port,
             &image_path,
             &backup_path,
@@ -415,11 +423,40 @@ pub async fn fw_flash(
             &mode,
             assume_brom,
             &confirm_word,
+            |progress| {
+                let _ = app.emit(FW_PROGRESS_EVENT, &progress);
+            },
         )
     })
     .await
     .map_err(|error| blocking_failed("ファームウェア書き込み", error))?
     .map_err(|error| describe(&error))
+}
+
+/// Soft-restart from BootROM back into firmware via `0xA1` WRITE16.
+///
+/// # Errors
+///
+/// A Japanese two-line message on Bluetooth SPP refusal or BootROM/transport failure.
+#[tauri::command]
+pub async fn fw_brom_restart(port: String, assume_brom: bool) -> Result<FwRestartOutcome, String> {
+    tauri::async_runtime::spawn_blocking(move || device::fw_brom_restart(&port, assume_brom))
+        .await
+        .map_err(|error| blocking_failed("BootROM ソフト再起動", error))?
+        .map_err(|error| describe(&error))
+}
+
+/// Send the one-byte DA restart when a previous session left the DA in RAM.
+///
+/// # Errors
+///
+/// A Japanese two-line message on Bluetooth SPP refusal or port/I/O failure.
+#[tauri::command]
+pub async fn fw_da_restart(port: String) -> Result<FwRestartOutcome, String> {
+    tauri::async_runtime::spawn_blocking(move || device::fw_da_restart(&port))
+        .await
+        .map_err(|error| blocking_failed("DA 再起動", error))?
+        .map_err(|error| describe(&error))
 }
 
 /// Run `action` against the loaded document (optionally verifying `source`).
@@ -589,9 +626,13 @@ mod tests {
 
         let inspect = serde_json::to_value(FwInspectDto {
             image_bytes: 406_620,
+            payload_bytes: Some(406_616),
+            crc32_status: String::from("verified_stripped"),
             image_sha256: String::from("abc"),
             backup_bytes: Some(406_620),
             backup_sha256: Some(String::from("def")),
+            backup_bt_mac: Some(String::from("00:11:22:33:44:55")),
+            backup_bt_mac_is_unset: false,
             profile: Some(String::from("V1.13")),
             wnro_patched: Some(true),
             diff_count: Some(3),
@@ -605,9 +646,13 @@ mod tests {
         .expect("serialize FwInspectDto");
         for key in [
             "imageBytes",
+            "payloadBytes",
+            "crc32Status",
             "imageSha256",
             "backupBytes",
             "backupSha256",
+            "backupBtMac",
+            "backupBtMacIsUnset",
             "wnroPatched",
             "diffCount",
             "outsidePatchOffsets",
@@ -623,10 +668,14 @@ mod tests {
         let flash = serde_json::to_value(FwFlashOutcome {
             port: String::from("/dev/ttyUSB0"),
             mode: device::FlashMode::Vendor,
-            bytes_written: 406_620,
+            bytes_written: 406_616,
             image_sha256: String::from("abc"),
             verified_read_back: true,
             restored_per_unit_bytes: 4,
+            restarted: true,
+            bt_mac_method: String::from("pmtk_restored"),
+            bt_mac: Some(String::from("00:11:22:33:44:55")),
+            warnings: vec![],
             elapsed_ms: 1500,
         })
         .expect("serialize FwFlashOutcome");
@@ -637,11 +686,46 @@ mod tests {
             "imageSha256",
             "verifiedReadBack",
             "restoredPerUnitBytes",
+            "restarted",
+            "btMacMethod",
+            "btMac",
+            "warnings",
             "elapsedMs",
         ] {
             assert!(flash.get(key).is_some(), "missing {key}");
         }
         assert_eq!(flash["mode"], "vendor");
+
+        let restart = serde_json::to_value(FwRestartOutcome {
+            port: String::from("/dev/ttyUSB0"),
+            method: String::from("bootrom_0xa1"),
+        })
+        .expect("serialize FwRestartOutcome");
+        assert_eq!(restart["port"], "/dev/ttyUSB0");
+        assert_eq!(restart["method"], "bootrom_0xa1");
+
+        let progress = serde_json::to_value(device::FwProgressEvent {
+            operation: String::from("flash"),
+            stage: String::from("writing"),
+            stage_label: String::from("フラッシュ書き込み中…"),
+            bytes: 204_800,
+            total: 406_620,
+            packets: 800,
+            percent: 50,
+        })
+        .expect("serialize FwProgressEvent");
+        for key in [
+            "operation",
+            "stage",
+            "stageLabel",
+            "bytes",
+            "total",
+            "packets",
+            "percent",
+        ] {
+            assert!(progress.get(key).is_some(), "missing {key}");
+        }
+        assert_eq!(progress["percent"], 50);
     }
 
     #[test]

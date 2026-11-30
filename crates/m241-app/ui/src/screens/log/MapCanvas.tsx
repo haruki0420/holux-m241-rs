@@ -30,8 +30,7 @@ import type { Bounds, LogSummary, PhotoDto, PointDto } from "../../lib/ipc";
 
 /** OSM raster tile endpoint, used only when the tile switch is on. */
 const OSM_TILES = ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"];
-const OSM_ATTRIBUTION =
-  '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
+const OSM_ATTRIBUTION = "© OpenStreetMap contributors";
 
 /** DADS palette tokens for MapLibre paint expressions. */
 const DADS_BLUE = "#1e4e8c";
@@ -147,6 +146,7 @@ export function MapCanvas({
   playing,
   tiles,
   fitTarget,
+  topClearance = 64,
   onOpenPopup,
   onClosePopup,
   onToggleFollow,
@@ -160,6 +160,7 @@ export function MapCanvas({
   playing: boolean;
   tiles: boolean;
   fitTarget: { bounds: Bounds; key: number } | null;
+  topClearance?: number;
   onOpenPopup: (index: number) => void;
   onClosePopup: () => void;
   onToggleFollow: () => void;
@@ -174,8 +175,11 @@ export function MapCanvas({
   const followRef = useRef(follow);
   const pointsRef = useRef<PointDto[]>(points);
   const playingRef = useRef(playing);
+  const tilesRef = useRef(tiles);
+  const topClearanceRef = useRef(topClearance);
   const [ready, setReady] = useState(false);
   const [mapFailure, setMapFailure] = useState<string | null>(null);
+  const [tileError, setTileError] = useState(false);
   const [hover, setHover] = useState<{
     lat: number;
     lon: number;
@@ -198,6 +202,15 @@ export function MapCanvas({
   useEffect(() => {
     playingRef.current = playing;
   }, [playing]);
+
+  useEffect(() => {
+    tilesRef.current = tiles;
+    setTileError(false);
+  }, [tiles]);
+
+  useEffect(() => {
+    topClearanceRef.current = topClearance;
+  }, [topClearance]);
 
   useEffect(() => {
     popupIndexRef.current = popupPoint?.index ?? null;
@@ -233,7 +246,14 @@ export function MapCanvas({
           [bounds.west, bounds.south],
           [bounds.east, bounds.north],
         ],
-        { padding: FIT_PADDING, maxZoom: 15, duration },
+        {
+          padding: {
+            ...FIT_PADDING,
+            top: Math.max(FIT_PADDING.top, topClearanceRef.current + 8),
+          },
+          maxZoom: 15,
+          duration,
+        },
       );
     },
     [summary.bounds],
@@ -354,6 +374,25 @@ export function MapCanvas({
       setReady(true);
     });
 
+    map.on("error", (event) => {
+      const sourceId = (event as { sourceId?: string }).sourceId;
+      if (tilesRef.current && (sourceId === "osm" || sourceId === undefined)) {
+        setTileError(true);
+      }
+    });
+
+    map.on("data", (event) => {
+      if (
+        event.dataType === "source" &&
+        event.sourceId === "osm" &&
+        event.isSourceLoaded &&
+        "tile" in event &&
+        event.tile !== undefined
+      ) {
+        setTileError(false);
+      }
+    });
+
     const nearestAt = (lat: number, lon: number): number | null => {
       const locator = locatorRef.current;
       if (locator === null) {
@@ -423,7 +462,14 @@ export function MapCanvas({
         [fitTarget.bounds.west, fitTarget.bounds.south],
         [fitTarget.bounds.east, fitTarget.bounds.north],
       ],
-      { padding: FIT_PADDING, maxZoom: 16, duration: 420 },
+      {
+        padding: {
+          ...FIT_PADDING,
+          top: Math.max(FIT_PADDING.top, topClearanceRef.current + 8),
+        },
+        maxZoom: 16,
+        duration: 420,
+      },
     );
   }, [fitTarget, ready]);
 
@@ -618,14 +664,29 @@ export function MapCanvas({
   );
 
   if (mapFailure !== null) {
-    return <FallbackTrack points={points} bounds={summary.bounds} reason={mapFailure} />;
+    return (
+      <FallbackTrack
+        points={points}
+        bounds={summary.bounds}
+        reason={mapFailure}
+        topClearance={topClearance}
+      />
+    );
   }
 
   const popupPlacement = popupPlacementFor(popupAt, size, popupPoint !== null);
   const popupPhoto = popupPoint === null ? undefined : photoForPoint.get(popupPoint.index);
 
   return (
-    <div className="relative min-h-0 flex-1 overflow-hidden bg-[var(--dads-surface-50)]">
+    <div
+      className="relative min-h-0 flex-1 overflow-hidden bg-[var(--dads-surface-50)]"
+      onClickCapture={(event) => {
+        const target = event.target as HTMLElement | null;
+        if (target?.closest(".maplibregl-ctrl-attrib a")) {
+          event.preventDefault();
+        }
+      }}
+    >
       <div
         aria-hidden="true"
         className="contour absolute inset-0"
@@ -645,7 +706,10 @@ export function MapCanvas({
       />
 
       <div className="pointer-events-none absolute inset-0">
-        <div className="pointer-events-auto absolute right-3 top-16 flex flex-col gap-1.5">
+        <div
+          className="pointer-events-auto absolute right-3 flex flex-col gap-1.5"
+          style={{ top: `${topClearance}px` }}
+        >
           <MapButton label="拡大" onClick={() => mapRef.current?.zoomIn({ duration: 160 })}>
             <Plus size={16} strokeWidth={2} aria-hidden="true" />
           </MapButton>
@@ -668,7 +732,7 @@ export function MapCanvas({
         </div>
 
         {hover === null ? null : (
-          <div className="map-readout">
+          <div className="map-readout" style={{ top: `${topClearance}px` }}>
             <p className="mono font-bold text-[var(--dads-ink)]">
               {hover.point === null
                 ? formatLatLon(hover.lat, hover.lon)
@@ -751,8 +815,15 @@ export function MapCanvas({
       )}
 
       {!tiles ? (
-        <p className="pointer-events-none absolute bottom-20 left-3 rounded border border-[var(--dads-border-control)] bg-white/90 px-2.5 py-1 text-xs font-bold text-[var(--dads-ink-sub)]">
+        <p className="pointer-events-none absolute bottom-20 left-3 z-map rounded border border-[var(--dads-border-control)] bg-white/90 px-2.5 py-1 text-xs font-bold text-[var(--dads-ink-sub)]">
           地図タイル オフ（軌跡のみ表示）
+        </p>
+      ) : tileError && ready ? (
+        <p
+          role="status"
+          className="pointer-events-none absolute bottom-20 left-3 z-map rounded border border-[var(--dads-warning-border)] bg-[var(--dads-warning-bg)] px-2.5 py-1 text-xs font-bold text-[var(--dads-warning)]"
+        >
+          地図タイルを取得できません（オフライン・軌跡のみ表示）
         </p>
       ) : null}
 
@@ -815,10 +886,12 @@ function FallbackTrack({
   points,
   bounds,
   reason,
+  topClearance,
 }: {
   points: PointDto[];
   bounds: Bounds | null;
   reason: string;
+  topClearance: number;
 }) {
   const effective = bounds ?? boundsOf(points);
   const paths = useMemo(() => {
@@ -842,7 +915,10 @@ function FallbackTrack({
   }, [points, effective]);
 
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col items-center justify-center bg-white p-6">
+    <div
+      className="relative flex min-h-0 flex-1 flex-col items-center justify-center bg-white px-6"
+      style={{ paddingTop: `${topClearance + 12}px`, paddingBottom: "88px" }}
+    >
       <div aria-hidden="true" className="contour absolute inset-0" />
       <svg
         viewBox="0 0 600 400"

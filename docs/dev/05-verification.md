@@ -439,6 +439,18 @@ m241: error: refused: the vendor gate is pinned to V1.13 (406620 bytes, SHA-256 
 
 Both exit 5.
 
+### 1.6 BootROM `0xA1` soft restart (`FUN_00101920`)
+
+The three-register `0xA1` WRITE16 soft-restart sequence derived from `FUN_00101920` in `DA_v3.8.4.bin` (`0x0030_4028 <- 0xBFFF`, `0x8021_0050 <- 0x1234`, `0x8021_0054 <- 0x5678`) was **confirmed on a real M-241 unit (✅)**: writing those three half-words through BootROM `0xA1` returns the chip from BootROM standby back into normal firmware execution without removing the battery.
+
+What remains **⚠️ 未検証 on hardware**:
+
+* the integrated toolkit paths (`m241 fw brom-restart`, the automatic post-read-back soft restart in `m241 fw flash`, and Tauri `fw_brom_restart`);
+* flashing a `.bin` image whose 4-byte IEEE CRC-32 trailer was stripped (`406,616` / `406,308` bytes) on real hardware;
+* `--allow-vendor` Bluetooth MAC save/restore via `$PMTK492*3D` → `$PMTK592` and `$PMTK392` on real hardware.
+
+All three above are exercised only against `FakeDevice` / `FakeDa` in the test suite.
+
 ## 1a. The Linux log-erase hardware session (2026-11-21)
 
 Device: retail Holux M-241 (MT3318) over USB serial (CP210x bridge).
@@ -485,6 +497,9 @@ nothing on this page makes the final head verified.
 | The `0xD9` → NMEA probe → `$PMTK180*3B` re-entry and read-back | ✅ measured 2026-11-22 (§1.5): after both successful writes the client restarted the chip, re-entered the BootROM through the NMEA hand-over and read the whole range back. The 2026-11-15 row recorded that the unit booted, not that this read-back ran |
 | The automatic `0xD9` restart and one retry after a `0xD3` failure | still not exercised on a unit: with the final-packet fix in place no `0xD3` failure occurred, so the restart-and-retry path ran only against the fake. The retry uses the same `FLASH_WRITE_START` / `FLASH_WRITE_LENGTH` and never recomputes the range |
 | `m241 fw da-restart` | ✅ measured once 2026-11-22: after `fw probe-da` left the DA running in RAM, the standalone `0xD9` was sent and the next `device info` answered, so the unit had booted its firmware. The command sends one byte, waits for no reply and never touches DTR/RTS; a unit sitting in the BootROM is not restarted by it (measured the same day) |
+| BootROM `0xA1` 3-register soft restart (`FUN_00101920`) vs toolkit integration (`m241 fw brom-restart` / `fw flash` auto-restart / Tauri `fw_brom_restart`) | ✅ the 3-register `0xA1` sequence (`0x0030_4028 <- 0xBFFF`, `0x8021_0050 <- 0x1234`, `0x8021_0054 <- 0x5678`) was confirmed on a real M-241 (§1.6); ⚠️ the integrated `m241` CLI / `m241-flash` / Tauri paths (`fw brom-restart`, post-read-back auto-restart in `fw flash`) have only run against `FakeDa` |
+| Flashing a CRC-32-stripped `.bin` (`406,616` / `406,308` bytes) on hardware | ⚠️ CRC-32 little-endian byte order was verified against official `.bin` files and stripped writes pass on `FakeDa`, but flashing a stripped payload without the trailing 4 bytes has not yet run on a real M-241 |
+| Bluetooth MAC protection (`$PMTK492*3D` → `$PMTK592` and `$PMTK392` restore) | ⚠️ implemented and tested against `FakeDevice` / `FakeDa`; not yet exercised on a real M-241 unit |
 | The 406,620-byte BootROM read split into `DUMP_CHUNK` frames | ✅ measured 2026-11-22 (§1.5): `fw dump` read 406,620 bytes in two independent passes that were identical, and the write read-back read the same range in one pass. A single 406,620-byte `0xA2` would exceed the five-second deadline at 115,200 8N1 |
 | The DA's `0xD6` read across multiple pages | one page per address was read on 2026-11-21; the advance between pages, the advance after the **last** page of a multi-page read, and any bytes the DA sends between pages are unmeasured (`docs/reference/01-da-protocol.md` §5.5, §7 item 4) |
 | The four bytes after the DA banner | origin is still not established. They were read as `0xBB` by the first `0xD3` on 2026-11-22 (§1.3); with the resynchronising read in place, every later run that day reached and passed the `0xD3` phase (§1.5). The client clears the input before `0xD6` and before the first `0xD3` and resynchronises the `0xD3` reply (skips up to 8 non-ACK bytes) |

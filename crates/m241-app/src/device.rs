@@ -12,19 +12,23 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use m241_core::firmware::image::{ERASED_TRAILER, TrailerKind, inspect_and_strip_crc32};
 use m241_core::firmware::profiles::{PROFILE_V1_12, PROFILE_V1_13, identify};
-use m241_core::firmware::{self, FirmwareImage, GpsEpoch, sha256_hex};
+use m241_core::firmware::{self, FirmwareImage, GpsEpoch, crc32_ieee, sha256_hex};
 use m241_core::protocol::Port;
 use m241_core::protocol::brom::DEFAULT_BOOTROM_BAUD;
-use m241_core::protocol::pmtk::{NMEA_BAUD, PmtkClient};
-use m241_core::protocol::port::Transport;
+use m241_core::protocol::pmtk::{NMEA_BAUD, PmtkClient, UNSET_BT_MAC, format_bt_mac};
+use m241_core::protocol::port::{Transport, is_bluetooth_port_name};
 use m241_core::{DeviceInfo as CoreDeviceInfo, Error, FirmwareProfile, Result};
 use m241_flash::da::{
     Confirmation, DaDigest, ImageClassification, VECTOR, VENDOR_PER_UNIT_DATA_BYTES,
     accept_unverified_image, accept_vendor_image, check_image, check_layout, check_physical_image,
-    classify_image, profile_patch_offsets, write_plan, write_plan_vendor,
+    classify_image, profile_patch_offsets, read_bt_mac_from_image, write_plan, write_plan_vendor,
 };
-use m241_flash::flow::{self, FlashRequest};
+use m241_flash::flow::{self, Event as FlowEvent, FlashRequest, MacProtectionMethod, Stage};
+
+/// Tauri IPC event name for real-time firmware dump/flash progress updates.
+pub const FW_PROGRESS_EVENT: &str = "m241:fw-progress";
 
 /// Typed confirmation word required to start [`fw_flash`].
 pub const WRITE_CONFIRMATION: &str = "WRITE";
@@ -103,6 +107,14 @@ pub fn list_ports() -> Vec<PortInfo> {
 
 fn describe_port(port: serialport::SerialPortInfo) -> PortInfo {
     let name = port.port_name;
+    if is_bluetooth_port_name(&name) {
+        return PortInfo {
+            name,
+            description: None,
+            kind: String::from("bluetooth"),
+            likely: false,
+        };
+    }
     match port.port_type {
         serialport::SerialPortType::UsbPort(usb) => {
             let description = usb.product.clone().or_else(|| usb.manufacturer.clone());
@@ -128,6 +140,26 @@ fn describe_port(port: serialport::SerialPortInfo) -> PortInfo {
             }
         }
     }
+}
+
+fn ensure_non_bluetooth_firmware_port(port_name: &str) -> Result<()> {
+    ensure_non_bluetooth_firmware_port_in(port_name, &list_ports())
+}
+
+fn ensure_non_bluetooth_firmware_port_in(port_name: &str, ports: &[PortInfo]) -> Result<()> {
+    let trimmed = port_name.trim();
+    let listed_bt = ports
+        .iter()
+        .any(|entry| entry.name.eq_ignore_ascii_case(trimmed) && entry.kind == "bluetooth");
+    if listed_bt || is_bluetooth_port_name(trimmed) {
+        return Err(Error::Safety {
+            reason: format!(
+                "refusing firmware operation on Bluetooth SPP port `{port_name}`: \
+                 BootROM/DA firmware operations require a wired USB serial cable"
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Whether a port's USB ids or description identify it as a logger cable.
@@ -282,12 +314,20 @@ pub struct FwPatchOutcome {
 pub struct FwInspectDto {
     /// Image size in bytes.
     pub image_bytes: u64,
+    /// Actual payload bytes written to flash (after stripping verified CRC-32 trailer, if any).
+    pub payload_bytes: Option<u64>,
+    /// CRC-32 trailer classification (`verified_stripped`, `erased_dump`, `crc_mismatch`, `not_applicable`).
+    pub crc32_status: String,
     /// Image SHA-256 hex digest.
     pub image_sha256: String,
     /// Optional backup size in bytes.
     pub backup_bytes: Option<u64>,
     /// Optional backup SHA-256 hex digest.
     pub backup_sha256: Option<String>,
+    /// Optional Bluetooth MAC (`0xF8..0xFD`) formatted from `--backup`.
+    pub backup_bt_mac: Option<String>,
+    /// Whether `backup_bt_mac` is `FF:FF:FF:FF:FF:FF`.
+    pub backup_bt_mac_is_unset: bool,
     /// Identified profile name, if known.
     pub profile: Option<String>,
     /// Whether the effective GPS epoch is already WNRO-patched (`None` if unreadable/unexpected).
@@ -336,14 +376,81 @@ pub struct FwFlashOutcome {
     pub mode: FlashMode,
     /// Number of bytes programmed and verified.
     pub bytes_written: usize,
-    /// SHA-256 of the written image.
+    /// SHA-256 of the written payload.
     pub image_sha256: String,
     /// Whether BootROM read-back matched under the mode's policy.
     pub verified_read_back: bool,
     /// Number of per-unit bytes (`0x5C..0x60`) restored by firmware across reboot.
     pub restored_per_unit_bytes: usize,
+    /// Whether the post-read-back BootROM soft restart (`0xA1`) transitioned back into firmware.
+    pub restarted: bool,
+    /// Bluetooth MAC protection method used (`not_applicable`, `pmtk_restored`, `backup_transplanted`, `pmtk_restore_failed`).
+    pub bt_mac_method: String,
+    /// Protected/saved Bluetooth MAC (`XX:XX:XX:XX:XX:XX`), if applicable.
+    pub bt_mac: Option<String>,
+    /// Non-fatal warnings emitted during the flash operation.
+    pub warnings: Vec<String>,
     /// Elapsed wall-clock time in milliseconds.
     pub elapsed_ms: u64,
+}
+
+/// Outcome of `fw_brom_restart` or `fw_da_restart`.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FwRestartOutcome {
+    /// Serial port that received the restart command.
+    pub port: String,
+    /// Restart mechanism (`bootrom_0xa1` or `da_restart`).
+    pub method: String,
+}
+
+/// Real-time progress update emitted during [`fw_flash_with_progress`] and
+/// [`fw_dump_with_progress`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FwProgressEvent {
+    /// Operation name: `"flash"` or `"dump"`.
+    pub operation: String,
+    /// Machine-readable stage identifier (`"entering"`, `"reading"`,
+    /// `"comparing"`, `"loading_da"`, `"writing"`, `"reading_back"`, `"saving"`).
+    pub stage: String,
+    /// Human-readable Japanese label for the current phase.
+    pub stage_label: String,
+    /// Bytes transferred so far in the current transfer phase (`0` otherwise).
+    pub bytes: usize,
+    /// Total bytes expected in the current transfer phase (`0` otherwise).
+    pub total: usize,
+    /// Packets acknowledged so far during `"writing"`.
+    pub packets: usize,
+    /// Completion percentage (`0..=100`).
+    pub percent: u8,
+}
+
+fn progress_percent(bytes: usize, total: usize) -> u8 {
+    if total == 0 {
+        return 0;
+    }
+    u8::try_from((bytes.saturating_mul(100) / total).min(100)).unwrap_or(100)
+}
+
+fn stage_progress_event(operation: &str, stage: Stage) -> FwProgressEvent {
+    let (stage_key, stage_label) = match stage {
+        Stage::Entering => ("entering", "BootROM へ移行中…"),
+        Stage::Reading => ("reading", "ファームウェアを吸い出し中…"),
+        Stage::Comparing => ("comparing", "事前照合中…"),
+        Stage::LoadingDa => ("loading_da", "DA を転送中…"),
+        Stage::Writing => ("writing", "フラッシュ書き込み中…"),
+        Stage::ReadingBack => ("reading_back", "再起動して読み戻し照合中…"),
+    };
+    FwProgressEvent {
+        operation: String::from(operation),
+        stage: String::from(stage_key),
+        stage_label: String::from(stage_label),
+        bytes: 0,
+        total: 0,
+        packets: 0,
+        percent: 0,
+    }
 }
 
 /// Validate an absolute file path and read its bytes.
@@ -445,18 +552,82 @@ fn epoch_patched_state(bytes: &[u8]) -> Option<bool> {
 /// # Errors
 ///
 /// [`Error`] from path validation, port opening, BootROM entry/read, or file writing.
+#[cfg(test)]
 pub fn fw_dump(port_name: &str, destination: &str, assume_brom: bool) -> Result<FwDumpOutcome> {
-    let dest_path = prepare_output_path(destination, "destination")?;
-    let transport = open_port(port_name, entry_baud(assume_brom))?;
-    fw_dump_on(transport, &dest_path, assume_brom)
+    fw_dump_with_progress(port_name, destination, assume_brom, |_| {})
 }
 
+/// Dump firmware from `port_name` (read-only) while emitting [`FwProgressEvent`]s.
+///
+/// # Errors
+///
+/// [`Error`] from path validation, port opening, BootROM entry/read, or file writing.
+pub fn fw_dump_with_progress(
+    port_name: &str,
+    destination: &str,
+    assume_brom: bool,
+    mut on_progress: impl FnMut(FwProgressEvent),
+) -> Result<FwDumpOutcome> {
+    let trimmed_port = port_name.trim();
+    if trimmed_port.is_empty() {
+        return Err(Error::Port {
+            message: String::from("no port name was given"),
+        });
+    }
+    ensure_non_bluetooth_firmware_port(trimmed_port)?;
+    let dest_path = prepare_output_path(destination, "destination")?;
+    let transport = open_port(trimmed_port, entry_baud(assume_brom))?;
+    fw_dump_on_with_progress(transport, &dest_path, assume_brom, &mut on_progress)
+}
+
+#[cfg(test)]
 fn fw_dump_on<T: Transport>(
     transport: T,
     dest_path: &Path,
     assume_brom: bool,
 ) -> Result<FwDumpOutcome> {
-    let bytes = flow::dump(transport, assume_brom, &mut |_| {})?;
+    fw_dump_on_with_progress(transport, dest_path, assume_brom, &mut |_| {})
+}
+
+fn fw_dump_on_with_progress<T: Transport>(
+    transport: T,
+    dest_path: &Path,
+    assume_brom: bool,
+    on_progress: &mut dyn FnMut(FwProgressEvent),
+) -> Result<FwDumpOutcome> {
+    let mut last_percent: Option<u8> = None;
+    let mut last_bytes: usize = 0;
+    let bytes = flow::dump(transport, assume_brom, &mut |event| match event {
+        FlowEvent::Stage(stage) => on_progress(stage_progress_event("dump", stage)),
+        FlowEvent::Dump { read, total } => {
+            let percent = progress_percent(read, total);
+            let is_first = last_percent.is_none();
+            let is_last = total > 0 && read >= total && last_bytes < read;
+            if is_first || is_last || last_percent != Some(percent) {
+                last_percent = Some(percent);
+                last_bytes = read;
+                on_progress(FwProgressEvent {
+                    operation: String::from("dump"),
+                    stage: String::from("reading"),
+                    stage_label: String::from("ファームウェアを吸い出し中…"),
+                    bytes: read,
+                    total,
+                    packets: 0,
+                    percent,
+                });
+            }
+        }
+        _ => {}
+    })?;
+    on_progress(FwProgressEvent {
+        operation: String::from("dump"),
+        stage: String::from("saving"),
+        stage_label: String::from("ファイルへ保存中…"),
+        bytes: bytes.len(),
+        total: bytes.len(),
+        packets: 0,
+        percent: 100,
+    });
     std::fs::write(dest_path, &bytes).map_err(|source| Error::Io {
         path: Some(dest_path.display().to_string()),
         source,
@@ -499,7 +670,8 @@ pub fn fw_patch(input_path: &str, output_path: &str) -> Result<FwPatchOutcome> {
         });
     }
 
-    let image = FirmwareImage::new(&bytes)?;
+    let prepared = inspect_and_strip_crc32(&bytes)?;
+    let image = FirmwareImage::new(prepared.payload)?;
     let _identification = identify(&image)?;
     let plan = firmware::patch::plan(&image)?;
     if !plan.changes_anything() {
@@ -511,8 +683,13 @@ pub fn fw_patch(input_path: &str, output_path: &str) -> Result<FwPatchOutcome> {
             offset: Some(firmware::image::EFFECTIVE_EPOCH_OFFSET),
         });
     }
-    let patched = plan.apply(&bytes)?;
-    let patched_image = FirmwareImage::new(&patched)?;
+    let mut patched = plan.apply(prepared.payload)?;
+    if matches!(prepared.trailer, TrailerKind::VerifiedCrc32 { .. }) {
+        let crc = crc32_ieee(&patched);
+        patched.extend_from_slice(&crc.to_le_bytes());
+    }
+    let written_prepared = inspect_and_strip_crc32(&patched)?;
+    let patched_image = FirmwareImage::new(written_prepared.payload)?;
     if !patched_image.is_patched() {
         return Err(Error::Firmware {
             message: String::from("patched image failed effective epoch verification"),
@@ -533,21 +710,29 @@ pub fn fw_patch(input_path: &str, output_path: &str) -> Result<FwPatchOutcome> {
 
 fn diff_summary(
     backup: &[u8],
-    image: &[u8],
+    payload: &[u8],
     profile: Option<&'static FirmwareProfile>,
 ) -> (Option<usize>, Option<bool>) {
-    if backup.len() != image.len() {
+    let compatible_erased_tail = backup.len() == payload.len().saturating_add(ERASED_TRAILER.len())
+        && backup.get(payload.len()..) == Some(ERASED_TRAILER.as_slice());
+    if backup.len() != payload.len() && !compatible_erased_tail {
         return (None, Some(true));
     }
-    let diff_count = backup
+    let compare_len = payload.len();
+    let (Some(backup_cmp), Some(payload_cmp)) =
+        (backup.get(..compare_len), payload.get(..compare_len))
+    else {
+        return (None, Some(true));
+    };
+    let diff_count = backup_cmp
         .iter()
-        .zip(image.iter())
+        .zip(payload_cmp.iter())
         .filter(|(a, b)| a != b)
         .count();
     let outside = match profile.and_then(profile_patch_offsets) {
-        Some(allowed) => backup
+        Some(allowed) => backup_cmp
             .iter()
-            .zip(image.iter())
+            .zip(payload_cmp.iter())
             .enumerate()
             .any(|(offset, (a, b))| a != b && !allowed.contains(&offset)),
         None => diff_count > 0,
@@ -574,14 +759,36 @@ pub fn fw_inspect(image_path: &str, backup_path: Option<&str>) -> Result<FwInspe
         .as_ref()
         .map(|b| u64::try_from(b.len()).unwrap_or(u64::MAX));
     let backup_sha256 = backup.as_deref().map(sha256_hex);
+    let raw_backup_mac = backup.as_deref().and_then(read_bt_mac_from_image);
+    let backup_bt_mac = raw_backup_mac.map(format_bt_mac);
+    let backup_bt_mac_is_unset = raw_backup_mac == Some(UNSET_BT_MAC);
+
+    let (payload_bytes, crc32_status, payload_slice): (Option<u64>, String, &[u8]) =
+        match inspect_and_strip_crc32(&image) {
+            Ok(prepared) => {
+                let status = match prepared.trailer {
+                    TrailerKind::VerifiedCrc32 { .. } => "verified_stripped",
+                    TrailerKind::ErasedDump { .. } => "erased_dump",
+                    TrailerKind::AlreadyStripped | TrailerKind::NoTrailerDeclaration => {
+                        "not_applicable"
+                    }
+                };
+                (
+                    Some(u64::try_from(prepared.payload.len()).unwrap_or(u64::MAX)),
+                    String::from(status),
+                    prepared.payload,
+                )
+            }
+            Err(_) => (None, String::from("crc_mismatch"), &image),
+        };
 
     let is_vendor_v113 = accept_vendor_image(&PROFILE_V1_13, &image).is_ok();
     let is_vendor_v112 = accept_vendor_image(&PROFILE_V1_12, &image).is_ok();
-    let arm_vector_ok = image.starts_with(&VECTOR);
-    let identified_profile = FirmwareImage::new(&image)
+    let arm_vector_ok = payload_slice.starts_with(&VECTOR);
+    let identified_profile = FirmwareImage::new(payload_slice)
         .ok()
         .and_then(|parsed| identify(&parsed).ok().map(|id| id.profile));
-    let wnro_patched = epoch_patched_state(&image);
+    let wnro_patched = epoch_patched_state(payload_slice);
 
     let mut warnings = Vec::new();
     if let Some(backup_data) = backup.as_deref()
@@ -610,7 +817,7 @@ pub fn fw_inspect(image_path: &str, backup_path: Option<&str>) -> Result<FwInspe
         }
         ImageClassification::OfficialVendor { profile } => {
             let (diff_count, outside) = match backup.as_deref() {
-                Some(backup_data) => diff_summary(backup_data, &image, Some(profile)),
+                Some(backup_data) => diff_summary(backup_data, payload_slice, Some(profile)),
                 None => (None, None),
             };
             warnings.push(format!(
@@ -620,6 +827,11 @@ pub fn fw_inspect(image_path: &str, backup_path: Option<&str>) -> Result<FwInspe
             warnings.push(String::from(
                 "公式ベンダーイメージは未パッチ状態（GPS エポックが 7168 日遅れ）です。",
             ));
+            if backup_bt_mac_is_unset {
+                warnings.push(String::from(
+                    "バックアップ内の Bluetooth MAC (0xF8..0xFD) が FF:FF:FF:FF:FF:FF です。NMEA $PMTK492 退避ができないフォールバック経路では未設定 MAC が書き込まれます。",
+                ));
+            }
             if profile.name == PROFILE_V1_12.name {
                 warnings.push(String::from(
                     "V1.12 ベンダーイメージ（406,312 バイト）の実機書き込みは未検証です。書き込み前に必ずバックアップを採取してください。",
@@ -634,7 +846,7 @@ pub fn fw_inspect(image_path: &str, backup_path: Option<&str>) -> Result<FwInspe
         }
         ImageClassification::Unverified { has_arm_vector, .. } => {
             let (diff_count, outside) = match backup.as_deref() {
-                Some(backup_data) => diff_summary(backup_data, &image, identified_profile),
+                Some(backup_data) => diff_summary(backup_data, payload_slice, identified_profile),
                 None => (None, None),
             };
             warnings.push(String::from(
@@ -659,7 +871,7 @@ pub fn fw_inspect(image_path: &str, backup_path: Option<&str>) -> Result<FwInspe
         }
         ImageClassification::Blocked { reason } => {
             let (diff_count, outside) = match backup.as_deref() {
-                Some(backup_data) => diff_summary(backup_data, &image, identified_profile),
+                Some(backup_data) => diff_summary(backup_data, payload_slice, identified_profile),
                 None => (None, None),
             };
             warnings.push(reason);
@@ -674,9 +886,13 @@ pub fn fw_inspect(image_path: &str, backup_path: Option<&str>) -> Result<FwInspe
 
     Ok(FwInspectDto {
         image_bytes: u64::try_from(image.len()).unwrap_or(u64::MAX),
+        payload_bytes,
+        crc32_status,
         image_sha256,
         backup_bytes,
         backup_sha256,
+        backup_bt_mac,
+        backup_bt_mac_is_unset,
         profile: profile_name,
         wnro_patched,
         diff_count,
@@ -716,6 +932,7 @@ pub fn fw_probe_da(
             message: String::from("no port name was given"),
         });
     }
+    ensure_non_bluetooth_firmware_port(trimmed_port)?;
     let da = read_absolute_file(da_path, "daPath")?;
     flow::check_da(&da)?;
     let transport = open_port(trimmed_port, entry_baud(assume_brom))?;
@@ -771,6 +988,8 @@ fn fw_probe_da_on<T: Transport>(
 ///
 /// [`Error::Safety`] for an untyped confirmation, bad mode, layout failure, bad DA,
 /// or failed image/backup acceptance; or transport/DA/read-back errors.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub fn fw_flash(
     port_name: &str,
     image_path: &str,
@@ -779,6 +998,37 @@ pub fn fw_flash(
     mode: &str,
     assume_brom: bool,
     confirm_word: &str,
+) -> Result<FwFlashOutcome> {
+    fw_flash_with_progress(
+        port_name,
+        image_path,
+        backup_path,
+        da_path,
+        mode,
+        assume_brom,
+        confirm_word,
+        |_| {},
+    )
+}
+
+/// Program firmware through [`m241_flash::flow::flash`] while emitting [`FwProgressEvent`]s.
+///
+/// Requires `confirm_word.trim() == "WRITE"` before reading files or opening the port.
+///
+/// # Errors
+///
+/// [`Error::Safety`] for an untyped confirmation, bad mode, layout failure, bad DA,
+/// or failed image/backup acceptance; or transport/DA/read-back errors.
+#[allow(clippy::too_many_arguments)]
+pub fn fw_flash_with_progress(
+    port_name: &str,
+    image_path: &str,
+    backup_path: &str,
+    da_path: &str,
+    mode: &str,
+    assume_brom: bool,
+    confirm_word: &str,
+    mut on_progress: impl FnMut(FwProgressEvent),
 ) -> Result<FwFlashOutcome> {
     if confirm_word.trim() != WRITE_CONFIRMATION {
         return Err(Error::Safety {
@@ -794,13 +1044,19 @@ pub fn fw_flash(
             message: String::from("no port name was given"),
         });
     }
+    ensure_non_bluetooth_firmware_port(trimmed_port)?;
     let backup = read_absolute_file(backup_path, "backupPath")?;
     let image = read_absolute_file(image_path, "imagePath")?;
     let da = read_absolute_file(da_path, "daPath")?;
     flow::check_da(&da)?;
     preflight_flash(parsed_mode, &backup, &image)?;
-    let transport = open_port(trimmed_port, entry_baud(assume_brom))?;
-    fw_flash_on(
+    let initial_baud = if parsed_mode == FlashMode::Vendor {
+        NMEA_BAUD
+    } else {
+        entry_baud(assume_brom)
+    };
+    let transport = open_port(trimmed_port, initial_baud)?;
+    fw_flash_on_with_progress(
         transport,
         trimmed_port,
         &backup,
@@ -810,7 +1066,67 @@ pub fn fw_flash(
         parsed_mode,
         assume_brom,
         confirm_word,
+        &mut on_progress,
     )
+}
+
+/// Soft-restart the unit from BootROM back into firmware (`m241_flash::flow::brom_restart`).
+///
+/// Refuses Bluetooth SPP ports before opening the device. Writes no flash and
+/// touches no DTR/RTS lines.
+///
+/// # Errors
+///
+/// [`Error::Safety`] on Bluetooth SPP ports or entry refusal, or transport/echo errors.
+pub fn fw_brom_restart(port_name: &str, assume_brom: bool) -> Result<FwRestartOutcome> {
+    let trimmed_port = port_name.trim();
+    if trimmed_port.is_empty() {
+        return Err(Error::Port {
+            message: String::from("no port name was given"),
+        });
+    }
+    ensure_non_bluetooth_firmware_port(trimmed_port)?;
+    let transport = open_port(trimmed_port, entry_baud(assume_brom))?;
+    fw_brom_restart_on(transport, trimmed_port, assume_brom)
+}
+
+fn fw_brom_restart_on<T: Transport>(
+    transport: T,
+    port_name: &str,
+    assume_brom: bool,
+) -> Result<FwRestartOutcome> {
+    flow::brom_restart(transport, assume_brom)?;
+    Ok(FwRestartOutcome {
+        port: port_name.to_owned(),
+        method: String::from("bootrom_0xa1"),
+    })
+}
+
+/// Send the one-byte DA restart when a previous session left the DA in RAM (`m241_flash::flow::da_restart`).
+///
+/// Refuses Bluetooth SPP ports before opening the device. Writes no flash.
+///
+/// # Errors
+///
+/// [`Error::Safety`] on Bluetooth SPP ports, or port/I/O errors.
+pub fn fw_da_restart(port_name: &str) -> Result<FwRestartOutcome> {
+    let trimmed_port = port_name.trim();
+    if trimmed_port.is_empty() {
+        return Err(Error::Port {
+            message: String::from("no port name was given"),
+        });
+    }
+    ensure_non_bluetooth_firmware_port(trimmed_port)?;
+    let transport = open_port(trimmed_port, DEFAULT_BOOTROM_BAUD)?;
+    fw_da_restart_on(transport, trimmed_port)
+}
+
+fn fw_da_restart_on<T: Transport>(transport: T, port_name: &str) -> Result<FwRestartOutcome> {
+    flow::da_restart(transport)?;
+    Ok(FwRestartOutcome {
+        port: port_name.to_owned(),
+        method: String::from("da_restart"),
+    })
 }
 
 fn preflight_flash(mode: FlashMode, backup: &[u8], image: &[u8]) -> Result<()> {
@@ -819,11 +1135,13 @@ fn preflight_flash(mode: FlashMode, backup: &[u8], image: &[u8]) -> Result<()> {
     check_layout()?;
     match mode {
         FlashMode::Strict => {
-            let profile = identify(&FirmwareImage::new(image)?)?.profile;
-            write_plan(profile, backup, image)?;
+            let prepared = inspect_and_strip_crc32(image)?;
+            let profile = identify(&FirmwareImage::new(prepared.payload)?)?.profile;
+            write_plan(profile, backup, prepared.payload)?;
         }
         FlashMode::Recover => {
-            if image != backup {
+            let prepared = inspect_and_strip_crc32(image)?;
+            if prepared.payload != backup {
                 return Err(Error::Safety {
                     reason: String::from(
                         "recover mode requires the image to be byte-identical to the backup",
@@ -845,6 +1163,7 @@ fn preflight_flash(mode: FlashMode, backup: &[u8], image: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn fw_flash_on<T: Transport>(
     transport: T,
@@ -856,6 +1175,33 @@ fn fw_flash_on<T: Transport>(
     mode: FlashMode,
     assume_brom: bool,
     confirm_word: &str,
+) -> Result<FwFlashOutcome> {
+    fw_flash_on_with_progress(
+        transport,
+        port_name,
+        backup,
+        image,
+        da,
+        da_digest,
+        mode,
+        assume_brom,
+        confirm_word,
+        &mut |_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fw_flash_on_with_progress<T: Transport>(
+    transport: T,
+    port_name: &str,
+    backup: &[u8],
+    image: &[u8],
+    da: &[u8],
+    da_digest: DaDigest,
+    mode: FlashMode,
+    assume_brom: bool,
+    confirm_word: &str,
+    on_progress: &mut dyn FnMut(FwProgressEvent),
 ) -> Result<FwFlashOutcome> {
     if confirm_word.trim() != WRITE_CONFIRMATION {
         return Err(Error::Safety {
@@ -878,8 +1224,19 @@ fn fw_flash_on<T: Transport>(
     } else {
         None
     };
-    let target_image = if mode == FlashMode::Recover {
+    let prepared_strict = if mode == FlashMode::Strict {
+        Some(inspect_and_strip_crc32(image)?)
+    } else {
+        None
+    };
+    let target_image = if let Some(v) = vendor {
+        v.image()
+    } else if let Some(u) = &unverified {
+        u.image()
+    } else if mode == FlashMode::Recover {
         backup
+    } else if let Some(p) = prepared_strict {
+        p.payload
     } else {
         image
     };
@@ -895,8 +1252,53 @@ fn fw_flash_on<T: Transport>(
         unverified,
     };
     let started = Instant::now();
-    let report = m241_flash::flow::flash(transport, &request, &mut |_| {})?;
+    let mut warnings = Vec::new();
+    let mut mac_method = MacProtectionMethod::NotApplicable;
+    let mut last_write_percent: Option<u8> = None;
+    let mut last_write_bytes: usize = 0;
+    let report = m241_flash::flow::flash(transport, &request, &mut |event| match event {
+        FlowEvent::Warning(msg) => warnings.push(msg),
+        FlowEvent::MacProtection(method) => mac_method = method,
+        FlowEvent::Stage(stage) => on_progress(stage_progress_event("flash", stage)),
+        FlowEvent::Write {
+            packets,
+            bytes,
+            total,
+        } => {
+            let percent = progress_percent(bytes, total);
+            let is_first = packets == 1;
+            let is_last = total > 0 && bytes >= total && last_write_bytes < bytes;
+            if is_first || is_last || last_write_percent != Some(percent) {
+                last_write_percent = Some(percent);
+                last_write_bytes = bytes;
+                on_progress(FwProgressEvent {
+                    operation: String::from("flash"),
+                    stage: String::from("writing"),
+                    stage_label: String::from("フラッシュ書き込み中…"),
+                    bytes,
+                    total,
+                    packets,
+                    percent,
+                });
+            }
+        }
+        _ => {}
+    })?;
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let (bt_mac_method, bt_mac) = match mac_method {
+        MacProtectionMethod::NotApplicable => (String::from("not_applicable"), None),
+        MacProtectionMethod::PmtkRestored { mac } => {
+            (String::from("pmtk_restored"), Some(format_bt_mac(mac)))
+        }
+        MacProtectionMethod::TransplantedFromBackup { mac } => (
+            String::from("backup_transplanted"),
+            Some(format_bt_mac(mac)),
+        ),
+        MacProtectionMethod::PmtkRestoreFailed { mac } => (
+            String::from("pmtk_restore_failed"),
+            Some(format_bt_mac(mac)),
+        ),
+    };
     Ok(FwFlashOutcome {
         port: port_name.to_owned(),
         mode,
@@ -904,6 +1306,10 @@ fn fw_flash_on<T: Transport>(
         image_sha256: sha256_hex(target_image),
         verified_read_back: report.verified == report.length,
         restored_per_unit_bytes: report.restored_per_unit_bytes,
+        restarted: report.restarted,
+        bt_mac_method,
+        bt_mac,
+        warnings,
         elapsed_ms,
     })
 }
@@ -1101,12 +1507,12 @@ mod tests {
 
     #[test]
     fn fw_flash_and_fw_probe_da_refuse_wrong_confirmation_words_before_port_open() {
-        let err = fw_probe_da("/dev/rfcomm0", "/nonexistent/da.bin", false, "write")
+        let err = fw_probe_da("/dev/ttyUSB0", "/nonexistent/da.bin", false, "write")
             .expect_err("wrong confirm word refused");
         assert!(matches!(err, Error::Safety { .. }));
 
         let err = fw_flash(
-            "/dev/rfcomm0",
+            "/dev/ttyUSB0",
             "/nonexistent/img.bin",
             "/nonexistent/bak.bin",
             "/nonexistent/da.bin",
@@ -1116,6 +1522,63 @@ mod tests {
         )
         .expect_err("wrong confirm word refused");
         assert!(matches!(err, Error::Safety { .. }));
+    }
+
+    #[test]
+    fn fw_firmware_operations_refuse_bluetooth_spp_ports_before_open() {
+        for port in ["/dev/rfcomm0", "/dev/RFCOMM2", "rfcomm1"] {
+            let err = fw_dump(port, "/nonexistent/dump.bin", true)
+                .expect_err("fw_dump refused on Bluetooth SPP");
+            assert!(matches!(err, Error::Safety { .. }), "got {err}");
+
+            let err = fw_probe_da(port, "/nonexistent/da.bin", true, PROBE_CONFIRMATION)
+                .expect_err("fw_probe_da refused on Bluetooth SPP");
+            assert!(matches!(err, Error::Safety { .. }), "got {err}");
+
+            let err = fw_flash(
+                port,
+                "/nonexistent/img.bin",
+                "/nonexistent/bak.bin",
+                "/nonexistent/da.bin",
+                "strict",
+                true,
+                WRITE_CONFIRMATION,
+            )
+            .expect_err("fw_flash refused on Bluetooth SPP");
+            assert!(matches!(err, Error::Safety { .. }), "got {err}");
+
+            let err =
+                fw_brom_restart(port, true).expect_err("fw_brom_restart refused on Bluetooth SPP");
+            assert!(matches!(err, Error::Safety { .. }), "got {err}");
+
+            let err = fw_da_restart(port).expect_err("fw_da_restart refused on Bluetooth SPP");
+            assert!(matches!(err, Error::Safety { .. }), "got {err}");
+        }
+    }
+
+    #[test]
+    fn ensure_non_bluetooth_firmware_port_in_matches_case_insensitively() {
+        let ports = vec![
+            PortInfo {
+                name: String::from("COM5"),
+                description: None,
+                kind: String::from("bluetooth"),
+                likely: false,
+            },
+            PortInfo {
+                name: String::from("COM3"),
+                description: Some(String::from("CP210x")),
+                kind: String::from("usb"),
+                likely: true,
+            },
+        ];
+        for candidate in ["com5", "COM5", " /dev/bluetooth/rfcomm3 "] {
+            let err = ensure_non_bluetooth_firmware_port_in(candidate, &ports)
+                .expect_err("Bluetooth port must be refused");
+            assert!(matches!(err, Error::Safety { .. }), "got {err}");
+        }
+        ensure_non_bluetooth_firmware_port_in("com3", &ports)
+            .expect("USB port COM3 stays permitted");
     }
 
     #[test]
@@ -1135,16 +1598,31 @@ mod tests {
 
         let probe = fw_probe_da_on(
             SharedDa(fake.clone()),
-            "/dev/rfcomm0",
+            "/dev/ttyUSB0",
             &da,
             da_digest.clone(),
             true,
             PROBE_CONFIRMATION,
         )
         .expect("probe_da");
-        assert_eq!(probe.port, "/dev/rfcomm0");
+        assert_eq!(probe.port, "/dev/ttyUSB0");
         assert_eq!(probe.flash_id, "00C2:22BA");
         assert_eq!(probe.da_version, "v3.8");
+
+        let da_restarted = fw_da_restart_on(SharedDa(fake.clone()), "/dev/ttyUSB0")
+            .expect("fw_da_restart_on succeeds");
+        assert_eq!(da_restarted.method, "da_restart");
+
+        let brom_fake = std::rc::Rc::new(std::cell::RefCell::new(
+            m241_flash::FakeDa::with_firmware(&stock),
+        ));
+        let brom_restarted = fw_brom_restart_on(SharedDa(brom_fake.clone()), "/dev/ttyUSB0", true)
+            .expect("fw_brom_restart_on succeeds");
+        assert_eq!(brom_restarted.method, "bootrom_0xa1");
+        assert_eq!(
+            brom_fake.borrow().mode(),
+            m241_flash::simulator::Mode::Firmware
+        );
 
         let patched_path = dir.join("patched.bin");
         fw_patch(
@@ -1161,7 +1639,7 @@ mod tests {
         ));
         let outcome = fw_flash_on(
             SharedDa(flash_fake.clone()),
-            "/dev/rfcomm0",
+            "/dev/ttyUSB0",
             &stock,
             &patched,
             &da,
@@ -1174,7 +1652,201 @@ mod tests {
         assert_eq!(outcome.mode, FlashMode::Strict);
         assert_eq!(outcome.bytes_written, stock.len());
         assert!(outcome.verified_read_back);
+        assert!(outcome.restarted);
+        assert_eq!(outcome.bt_mac_method, "not_applicable");
         assert_eq!(flash_fake.borrow().memory(), &patched[..]);
+        assert_eq!(
+            flash_fake.borrow().mode(),
+            m241_flash::simulator::Mode::Firmware
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn fw_inspect_patch_and_flash_handle_crc32_trailer_and_unset_backup_mac() {
+        use m241_core::firmware::image::FW_SIZE_OFFSET;
+        let dir = temp_dir("m241-app-crc32");
+        let body_len = PROFILE_V1_13.body_size();
+        let mut stock_bin = synthetic_stock_v113();
+        stock_bin[FW_SIZE_OFFSET..FW_SIZE_OFFSET + 4]
+            .copy_from_slice(&(body_len as u32).to_le_bytes());
+        let crc = crc32_ieee(&stock_bin[..body_len]);
+        stock_bin[body_len..].copy_from_slice(&crc.to_le_bytes());
+
+        let mut backup = stock_bin.clone();
+        backup[body_len..].fill(0xFF);
+        backup[0xF8..0xFE].fill(0xFF);
+
+        let stock_path = dir.join("stock.bin");
+        let patched_path = dir.join("patched.bin");
+        let backup_path = dir.join("backup.bin");
+        std::fs::write(&stock_path, &stock_bin).expect("write stock");
+        std::fs::write(&backup_path, &backup).expect("write backup");
+
+        let inspected = fw_inspect(
+            &stock_path.display().to_string(),
+            Some(&backup_path.display().to_string()),
+        )
+        .expect("inspect");
+        assert_eq!(inspected.image_bytes, stock_bin.len() as u64);
+        assert_eq!(inspected.payload_bytes, Some(body_len as u64));
+        assert_eq!(inspected.crc32_status, "verified_stripped");
+        assert_eq!(
+            inspected.backup_bt_mac.as_deref(),
+            Some("FF:FF:FF:FF:FF:FF")
+        );
+        assert!(inspected.backup_bt_mac_is_unset);
+
+        fw_patch(
+            &stock_path.display().to_string(),
+            &patched_path.display().to_string(),
+        )
+        .expect("patch with crc32");
+        let patched = std::fs::read(&patched_path).expect("read patched");
+        let (da, da_digest) = fake_da();
+        let flash_fake = std::rc::Rc::new(std::cell::RefCell::new(
+            m241_flash::FakeDa::with_firmware(&backup),
+        ));
+        let outcome = fw_flash_on(
+            SharedDa(flash_fake.clone()),
+            "/dev/ttyUSB0",
+            &backup,
+            &patched,
+            &da,
+            da_digest,
+            FlashMode::Strict,
+            true,
+            WRITE_CONFIRMATION,
+        )
+        .expect("strict flash strips 4B CRC-32");
+        assert_eq!(outcome.bytes_written, body_len);
+        assert_eq!(
+            &flash_fake.borrow().memory()[body_len..PROFILE_V1_13.size],
+            &[0xFF; 4]
+        );
+
+        let mut corrupt = stock_bin;
+        corrupt[body_len] ^= 0x01;
+        let corrupt_path = dir.join("corrupt.bin");
+        std::fs::write(&corrupt_path, &corrupt).expect("write corrupt");
+        let bad_inspect =
+            fw_inspect(&corrupt_path.display().to_string(), None).expect("inspect bad crc");
+        assert_eq!(bad_inspect.crc32_status, "crc_mismatch");
+        assert_eq!(bad_inspect.payload_bytes, None);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn fw_flash_on_with_progress_emits_stages_and_throttled_write_percent() {
+        let dir = temp_dir("m241-app-flash-progress");
+        let backup = synthetic_stock_v113();
+        let backup_path = dir.join("backup.bin");
+        let patched_path = dir.join("patched.bin");
+        std::fs::write(&backup_path, &backup).expect("write backup");
+        fw_patch(
+            &backup_path.display().to_string(),
+            &patched_path.display().to_string(),
+        )
+        .expect("patch");
+        let patched = std::fs::read(&patched_path).expect("read patched");
+        let (da, da_digest) = fake_da();
+        let fake = std::rc::Rc::new(std::cell::RefCell::new(m241_flash::FakeDa::with_firmware(
+            &backup,
+        )));
+
+        let mut events = Vec::new();
+        let outcome = fw_flash_on_with_progress(
+            SharedDa(fake),
+            "/dev/ttyUSB0",
+            &backup,
+            &patched,
+            &da,
+            da_digest,
+            FlashMode::Strict,
+            true,
+            WRITE_CONFIRMATION,
+            &mut |event| events.push(event),
+        )
+        .expect("flash succeeds");
+        assert_eq!(outcome.bytes_written, patched.len());
+
+        let stage_order: Vec<&str> = events
+            .iter()
+            .filter(|e| e.total == 0)
+            .map(|e| e.stage.as_str())
+            .collect();
+        assert_eq!(
+            stage_order,
+            vec![
+                "entering",
+                "comparing",
+                "loading_da",
+                "writing",
+                "reading_back"
+            ]
+        );
+        assert!(events.iter().all(|e| e.operation == "flash"));
+        assert!(events.iter().all(|e| !e.stage_label.is_empty()));
+
+        let write_progress: Vec<&FwProgressEvent> = events
+            .iter()
+            .filter(|e| e.stage == "writing" && e.total > 0)
+            .collect();
+        assert!(!write_progress.is_empty());
+        assert_eq!(write_progress.first().map(|e| e.packets), Some(1));
+        assert_eq!(write_progress.first().map(|e| e.percent), Some(0));
+        assert_eq!(
+            write_progress.last().map(|e| (e.bytes, e.total, e.percent)),
+            Some((patched.len(), patched.len(), 100))
+        );
+        assert!(
+            write_progress.len() <= 105,
+            "write progress events should be throttled (got {})",
+            write_progress.len()
+        );
+        for pair in write_progress.windows(2) {
+            assert!(pair[0].percent <= pair[1].percent);
+            assert!(pair[0].bytes < pair[1].bytes);
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn fw_dump_on_with_progress_emits_stages_and_percent() {
+        let dir = temp_dir("m241-app-dump-progress");
+        let dump_path = dir.join("dump.bin");
+        let stock = synthetic_stock_v113();
+        let fake = std::rc::Rc::new(std::cell::RefCell::new(m241_flash::FakeDa::with_firmware(
+            &stock,
+        )));
+
+        let mut events = Vec::new();
+        let outcome = fw_dump_on_with_progress(SharedDa(fake), &dump_path, true, &mut |event| {
+            events.push(event);
+        })
+        .expect("dump succeeds");
+        assert_eq!(outcome.bytes, stock.len() as u64);
+
+        assert!(events.iter().all(|e| e.operation == "dump"));
+        let stages: Vec<&str> = events
+            .iter()
+            .filter(|e| e.total == 0 || e.stage == "saving")
+            .map(|e| e.stage.as_str())
+            .collect();
+        assert_eq!(stages, vec!["entering", "reading", "saving"]);
+
+        let read_progress: Vec<&FwProgressEvent> = events
+            .iter()
+            .filter(|e| e.stage == "reading" && e.total > 0)
+            .collect();
+        assert!(!read_progress.is_empty());
+        assert_eq!(
+            read_progress.last().map(|e| (e.bytes, e.total, e.percent)),
+            Some((stock.len(), stock.len(), 100))
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

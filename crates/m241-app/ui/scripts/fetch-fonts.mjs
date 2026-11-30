@@ -45,15 +45,21 @@ async function collectText() {
   for (let code = 0x20; code <= 0x7e; code += 1) {
     ascii.add(String.fromCharCode(code));
   }
-  for await (const file of walk(join(UI, "src"))) {
-    const dot = file.lastIndexOf(".");
-    if (!SOURCE_EXTENSIONS.has(file.slice(dot))) {
-      continue;
-    }
-    const text = await readFile(file, "utf8");
-    for (const ch of text) {
-      if (ch.codePointAt(0) > 0x7e) {
-        nonAscii.add(ch);
+  for (const [dir, exts] of [
+    [join(UI, "src"), SOURCE_EXTENSIONS],
+    [join(UI, "..", "src"), new Set([".rs"])],
+    [join(UI, "..", "..", "m241-flash", "src"), new Set([".rs"])],
+  ]) {
+    for await (const file of walk(dir)) {
+      const dot = file.lastIndexOf(".");
+      if (dot < 0 || !exts.has(file.slice(dot))) {
+        continue;
+      }
+      const text = await readFile(file, "utf8");
+      for (const ch of text) {
+        if (ch.codePointAt(0) > 0x7e) {
+          nonAscii.add(ch);
+        }
       }
     }
   }

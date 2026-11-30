@@ -15,6 +15,6 @@ Generated files:
 
 - inter-400.woff2 13404 bytes Inter 400
 - inter-500.woff2 13696 bytes Inter 500
-- noto-sans-jp-400.woff2 38904 bytes Noto Sans JP 400
-- noto-sans-jp-500.woff2 38792 bytes Noto Sans JP 500
+- noto-sans-jp-400.woff2 82928 bytes Noto Sans JP 400
+- noto-sans-jp-500.woff2 83436 bytes Noto Sans JP 500
 - jetbrains-mono-400.woff2 17296 bytes JetBrains Mono 400

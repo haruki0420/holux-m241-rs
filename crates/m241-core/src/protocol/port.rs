@@ -44,6 +44,51 @@ pub trait Transport: std::fmt::Debug {
     fn set_control_lines(&mut self, asserted: bool) -> Result<()>;
 }
 
+/// Serial port transport family reported by the OS or inferred from the device name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PortKind {
+    /// USB-serial adapter (CP210x, PL2303, FTDI, CH340, …).
+    Usb,
+    /// PCI serial port.
+    Pci,
+    /// Bluetooth Serial Port Profile (SPP).
+    Bluetooth,
+    /// Unknown or unclassified port type.
+    #[default]
+    Unknown,
+}
+
+impl PortKind {
+    /// Lowercase wire label matching the frontend's `PortInfo.kind`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Usb => "usb",
+            Self::Pci => "pci",
+            Self::Bluetooth => "bluetooth",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Whether `port_name` names a Bluetooth RFCOMM device node (`/dev/rfcomm*`, `rfcomm*`,
+/// case-insensitive).
+#[must_use]
+pub fn is_bluetooth_port_name(port_name: &str) -> bool {
+    let trimmed = port_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    leaf.to_ascii_lowercase().starts_with("rfcomm")
+}
+
+/// Whether a port is a Bluetooth SPP link by OS port kind or device name.
+#[must_use]
+pub fn is_bluetooth_port(port_name: &str, kind: Option<PortKind>) -> bool {
+    kind == Some(PortKind::Bluetooth) || is_bluetooth_port_name(port_name)
+}
+
 /// A real serial port.
 #[derive(Debug)]
 pub struct Port {
@@ -178,5 +223,20 @@ mod tests {
             .write_all(&[0xa0, 0x0a, 0x50, 0x05])
             .expect("record the sync probe");
         assert_eq!(recorder.written, vec![0xa0, 0x0a, 0x50, 0x05]);
+    }
+
+    #[test]
+    fn is_bluetooth_port_name_matches_rfcomm_variants_and_rejects_usb() {
+        assert!(is_bluetooth_port_name("/dev/rfcomm0"));
+        assert!(is_bluetooth_port_name(" /dev/RFCOMM12 "));
+        assert!(is_bluetooth_port_name("rfcomm0"));
+        assert!(is_bluetooth_port_name("/dev/bluetooth/rfcomm3"));
+        assert!(!is_bluetooth_port_name("/dev/ttyUSB0"));
+        assert!(!is_bluetooth_port_name("COM3"));
+        assert!(!is_bluetooth_port_name(""));
+
+        assert!(is_bluetooth_port("COM5", Some(PortKind::Bluetooth)));
+        assert!(is_bluetooth_port("/dev/rfcomm0", Some(PortKind::Unknown)));
+        assert!(!is_bluetooth_port("/dev/ttyUSB0", Some(PortKind::Usb)));
     }
 }

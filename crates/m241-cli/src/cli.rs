@@ -192,6 +192,12 @@ pub enum FwCommand {
     /// needed, and DTR/RTS are never touched. Use it when a failed DA phase
     /// left the unit unresponsive instead of removing the battery.
     DaRestart(DaRestartOptions),
+    /// Soft-restart a unit waiting in BootROM via `0xA1` WRITE16 (`FUN_00101920`).
+    ///
+    /// Writes the three measured reset registers in RAM/chip control space so
+    /// the unit boots its firmware without removing the battery. Writes no flash,
+    /// requires no `--yes`, and never touches DTR/RTS.
+    BromRestart(BromRestartOptions),
 }
 
 /// `m241 fw flash`: check an image against a backup, or write it.
@@ -327,6 +333,22 @@ pub struct DaRestartOptions {
     /// Serial port, or `auto` to pick the only likely cable.
     #[arg(long, default_value = "auto")]
     pub port: String,
+}
+
+/// `m241 fw brom-restart`: soft-restart from BootROM into firmware via `0xA1`.
+#[derive(Debug, Args)]
+pub struct BromRestartOptions {
+    /// Serial port, or `auto` to pick the only likely cable.
+    #[arg(long, default_value = "auto")]
+    pub port: String,
+
+    /// The chip is already in the BootROM; send the sync without `$PMTK180`.
+    #[arg(long)]
+    pub assume_brom: bool,
+
+    /// Print one JSON object instead of labelled lines.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
